@@ -49,6 +49,7 @@ function events(b: B, evs: readonly WireEvent[], create: (b: B, offs: number[]) 
     if (name) fb.Event.addName(b, name);
     if (e.uid) fb.Event.addUid(b, fb.Uuid128.createUuid128(b, e.uid.hi, e.uid.lo));
     if (e.version) fb.Event.addVersion(b, e.version);
+    if (e.expiresAtMs) fb.Event.addExpiresAtMs(b, e.expiresAtMs);
     return fb.Event.endEvent(b);
   });
   return create(b, offs);
@@ -199,13 +200,15 @@ function body(b: B, m: ServerMsg): [fb.ServerBody, number] {
 }
 
 export function encodeServerPacket(frames: readonly ServerFrame[], ident = 'RTES'): Uint8Array {
+  const clock = frames.find((f) => (f.msg.type === 'deliver' || f.msg.type === 'snapshot') && f.msg.signalClock)?.msg;
+  const serverTimeMs = clock && (clock.type === 'deliver' || clock.type === 'snapshot') ? clock.signalClock?.serverTimeMs ?? 0n : 0n;
   const b = new flatbuffers.Builder(256);
   const offs = frames.map((f) => {
     const [type, off] = body(b, f.msg);
     return fb.ServerFrame.createServerFrame(b, f.corr, type, off);
   });
   const vec = fb.ServerPacket.createFramesVector(b, offs);
-  b.finish(fb.ServerPacket.createServerPacket(b, vec), ident);
+  b.finish(fb.ServerPacket.createServerPacket(b, vec, serverTimeMs), ident);
   return b.asUint8Array().slice();
 }
 
