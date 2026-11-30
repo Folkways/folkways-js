@@ -1080,10 +1080,9 @@ describe('topic views', () => {
 
   it('does not keep historical topic handles or create headless histories', async () => {
     const { c, conn } = await connected();
-    for (let i = 0; i < 100_000; i++) {
-      const t = c.topic('churn/' + i);
-      expect(t.name).toBe('churn/' + i);
-    }
+    const baseline = c.diagnostics();
+    for (let i = 0; i < 100_000; i++) c.topic('churn/' + i);
+    expect(c.diagnostics()).toEqual(baseline);
     const room = c.topic('chat/headless');
     const pub = room.publish('message', 'x');
     conn.reply((await conn.next('publish')).corr, ack(1n));
@@ -1091,7 +1090,9 @@ describe('topic views', () => {
     expect(room.messages.getSnapshot()).toEqual([]);
     const lease = room.messages.open();
     expect(lease.getSnapshot()).toEqual([]);
+    expect(c.diagnostics().viewLeases).toBe(1);
     lease.dispose();
+    expect(c.diagnostics()).toEqual(baseline);
   });
 
   it('shows a send as pending, then sent, and replaces it with the delivered copy in place', async () => {
