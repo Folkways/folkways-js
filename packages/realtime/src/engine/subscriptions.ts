@@ -688,8 +688,8 @@ export class SubscriptionRegistry {
   private storeValue(entry: TopicEntry, event: WireEvent, delivery: DeliveryClass, now: number, cached = false, observedAt = now, signalExpiresAt = this.signalDeadline(event, delivery, now)): boolean {
     const maps = delivery === DeliveryClass.LastValue ? entry.kv : delivery === DeliveryClass.Ephemeral ? entry.signals : undefined;
     const name = event.name ?? '';
-    const key = delivery === DeliveryClass.LastValue ? event.key ?? event.publisher : event.publisher;
-    const previous = maps?.get(name)?.get(key);
+    const valueKey = delivery === DeliveryClass.LastValue ? event.key ?? event.publisher : event.publisher;
+    const previous = maps?.get(name)?.get(valueKey);
     const retain = !!maps && !event.tombstone && (signalExpiresAt === undefined || signalExpiresAt > observedAt);
     if (maps) {
       const count = this.stateCount + Number(retain) - Number(!!previous);
