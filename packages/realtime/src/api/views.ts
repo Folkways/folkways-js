@@ -16,12 +16,10 @@ type Entry = TopicMessage & { readonly localId?: string; readonly ackedId?: stri
  */
 export class ValuesView implements ReadonlyMap<string, Message>, LiveView<ReadonlyMap<string, Message>> {
   private readonly live: Live<ReadonlyMap<string, Message>>;
-  private timer?: ReturnType<typeof setTimeout>;
 
   /** @internal */
   constructor(
     private readonly read: () => ReadonlyMap<string, Message>,
-    private readonly nextExpiry: () => number | undefined,
     onError: (err: unknown) => void,
   ) {
     this.live = new Live<ReadonlyMap<string, Message>>(read(), onError);
@@ -30,12 +28,9 @@ export class ValuesView implements ReadonlyMap<string, Message>, LiveView<Readon
   readonly getSnapshot = (): ReadonlyMap<string, Message> => this.live.getSnapshot();
   readonly subscribe = (listener: () => void): (() => void) => this.live.subscribe(listener);
 
-  /** @internal Recomputes the snapshot; schedules the next signal expiry. */
+  /** @internal Recomputes the snapshot; expiry is managed by the registry. */
   refresh(): void {
-    clearTimeout(this.timer);
     this.live.set(this.read());
-    const at = this.nextExpiry();
-    if (at !== undefined) this.timer = setTimeout(() => this.refresh(), Math.max(0, at - Date.now()) + 1);
   }
 
   get size(): number {
@@ -93,7 +88,6 @@ export class TopicViews {
     if (!v) {
       v = new ValuesView(
         () => this.readValues(event),
-        () => this.nextSignalExpiry(event),
         this.onError,
       );
       this.valueViews.set(k, v);
@@ -218,7 +212,7 @@ export class TopicViews {
       for (const [name, byKey] of byName) {
         if (event !== undefined && name !== event) continue;
         for (const [key, v] of byKey) {
-          if (signals && v.receivedAt < cutoff) continue;
+          if (signals && v.receivedAt <= cutoff) continue;
           // Across event names, keys are scoped by name: read/user:7, location/user:7.
           out.set(event === undefined && name !== '' ? `${name}/${key}` : key, toMessage({ topic: this.topic, event: v.event, delivery: v.delivery, replayed: false, fromSnapshot: true, fromCache: v.cached }));
         }
@@ -233,19 +227,4 @@ export class TopicViews {
     return out;
   }
 
-  private nextSignalExpiry(event: string | undefined): number | undefined {
-    let next: number | undefined;
-    const cutoff = Date.now() - this.signalTtlMs;
-    for (const entry of this.entries.keys()) {
-      for (const [name, byKey] of this.engine.values(entry).signals) {
-        if (event !== undefined && name !== event) continue;
-        for (const v of byKey.values()) {
-          if (v.receivedAt < cutoff || v.delivery !== DeliveryClass.Ephemeral) continue;
-          const at = v.receivedAt + this.signalTtlMs;
-          if (next === undefined || at < next) next = at;
-        }
-      }
-    }
-    return next;
-  }
 }
