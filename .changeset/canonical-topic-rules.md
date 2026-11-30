@@ -2,4 +2,12 @@
 "@folkwaysio/realtime": minor
 ---
 
-Export canonical nested topic rules from `defineTopic().rule()`, validate event names against the 64-byte UTF-8 limit for definitions and client/server publishing, and clarify cursor versus UID identity. The rule export replaces the previous separate key and TTL maps; event definition inputs remain unchanged.
+**Breaking:** `defineTopic().rule()` returns a different `TopicRule` shape, matching what the service reads. Event options now sit on each event, and the separate maps are gone:
+
+- `events` maps each event name to `{ delivery, key_is_publisher?, ttl_ms? }` instead of a bare delivery type.
+- The top-level `keyIsPublisher` and `ttlMs` fields are removed.
+- `strict_events: true` is always set.
+
+Code that reads `rule().events[name]` as a string, or reads `rule().keyIsPublisher` or `rule().ttlMs`, must be updated. Rules exported in the old shape lost their key and lifetime options when pasted into the dashboard, so export them again. `defineTopic()` inputs are unchanged.
+
+Event names are validated against the 64-byte UTF-8 limit in definitions and in client and server publishing. The docs now separate cursors and display ids from the stable `uid`.
