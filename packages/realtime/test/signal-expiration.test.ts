@@ -3,17 +3,47 @@ import { ExpiryScheduler } from '../src/engine/expiry-scheduler';
 import { SubscriptionRegistry, type TopicListener } from '../src/engine/subscriptions';
 import { memoryCursorStore } from '../src/engine/cursor-store';
 import { silentLogger } from '../src/shared/logger';
+import { Code } from '../src/shared/codes';
+import { RealtimeError } from '../src/shared/errors';
+import { resolveOptions } from '../src/api/options';
 import { DeliveryClass, OnGap, StartAt, type WireEvent } from '../src/transport';
 
-afterEach(() => { vi.useRealTimers(); });
+const spec = { start: StartAt.Latest, lastN: 0, onGap: OnGap.FromOldest, snapshot: true, resume: false };
+const event = (publisher: string, extra: Partial<WireEvent> = {}): WireEvent => ({
+  topicId: 1n, epoch: 1n, seq: 0n, serverTsMs: Date.now(), clientTsMs: 0,
+  publisher, name: 'typing', tombstone: false, contentType: 0, headers: [],
+  payload: new Uint8Array(1024), delivery: DeliveryClass.Ephemeral, ...extra,
+});
+const frame = (...events: WireEvent[]) => ({
+  topicId: 1n, delivery: DeliveryClass.Unspecified, replayed: false, events,
+});
+function listener(extra: Partial<TopicListener> = {}): TopicListener {
+  return {
+    onActive() {}, onEvent() {}, onSnapshot() {}, onGap() {},
+    onResync() {}, onFailed() {}, onEnded() {}, ...extra,
+  };
+}
+function registry(signalTtlMs = 100) {
+  return new SubscriptionRegistry({
+    cursorStore: memoryCursorStore(), logger: silentLogger, onChange() {},
+    signalTtlMs, now: Date.now,
+  });
+}
+function fakeClock() {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+}
+afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe('signal expiry', () => {
-  it('replaces deadlines in place and keeps only one timer', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(0);
+  it('replaces deadlines in place without rearming the timer on each refresh', () => {
+    fakeClock();
+    const timer = vi.spyOn(globalThis, 'setTimeout');
     const expired: string[] = [];
     const scheduler = new ExpiryScheduler<string>(Date.now, (keys) => expired.push(...keys));
     for (let i = 0; i < 100_000; i++) scheduler.set('same', 100 + i);
+    expect(scheduler.size).toBe(1);
+    expect(timer).toHaveBeenCalledTimes(1);
     scheduler.set('other', 50);
     expect(scheduler.size).toBe(2);
     expect(vi.getTimerCount()).toBe(1);
@@ -24,48 +54,158 @@ describe('signal expiry', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('handles earlier deadlines, arbitrary deletion and a large batch of expirations', () => {
+    fakeClock();
+    const expired = new Set<number>();
+    const scheduler = new ExpiryScheduler<number>(Date.now, (keys) => {
+      for (const key of keys) {
+        expect(expired.has(key)).toBe(false);
+        expired.add(key);
+      }
+    });
+    for (let i = 0; i < 10_000; i++) scheduler.set(i, 100 + (i % 10));
+    for (let i = 0; i < 10_000; i += 2) scheduler.delete(i);
+    scheduler.set(9999, 10);
+    vi.advanceTimersByTime(10);
+    expect(expired).toEqual(new Set([9999]));
+    vi.advanceTimersByTime(100);
+    expect(expired.size).toBe(5_000);
+    expect(scheduler.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(() => scheduler.set(1, Infinity)).toThrow(RangeError);
+  });
+
   it('removes idle signals, preserves refreshed values and clears on unsubscribe', async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(0);
+    fakeClock();
     const changed = vi.fn();
-    const listener: TopicListener = {
-      onActive() {}, onEvent() {}, onSnapshot() {}, onGap() {},
-      onResync() {}, onFailed() {}, onEnded() {}, onValuesChanged: changed,
-    };
-    const registry = new SubscriptionRegistry({
-      cursorStore: memoryCursorStore(), logger: silentLogger, onChange() {},
-      signalTtlMs: 100,
-    });
-    const entry = registry.add('chat/1', {
-      start: StartAt.Latest, lastN: 0, onGap: OnGap.FromOldest,
-      snapshot: true, resume: false,
-    }, listener);
-    const event = (publisher: string): WireEvent => ({
-      topicId: 1n, epoch: 1n, seq: 0n, serverTsMs: Date.now(), clientTsMs: 0,
-      publisher, name: 'typing', tombstone: false, contentType: 0, headers: [],
-      payload: new Uint8Array(1024), delivery: DeliveryClass.Ephemeral,
-    });
-    const deliver = (publisher: string) => registry.onDeliver(entry, {
-      topicId: 1n, delivery: DeliveryClass.Ephemeral, replayed: false,
-      events: [event(publisher)],
-    });
-    deliver('alice');
-    deliver('bob');
+    const l = listener({ onValuesChanged: changed });
+    const r = registry();
+    const entry = r.add('chat/1', spec, l);
+    r.onDeliver(entry, frame(event('alice'), event('bob')));
+    await entry.chain;
+    changed.mockClear();
     vi.advanceTimersByTime(50);
-    deliver('alice');
+    r.onDeliver(entry, frame(event('alice')));
+    await entry.chain;
+    changed.mockClear();
     vi.advanceTimersByTime(50);
+    await Promise.resolve();
     expect([...entry.signals.get('typing')!.keys()]).toEqual(['alice']);
-    expect(registry.currentValues(entry).map((v) => v.event.publisher)).toEqual(['alice']);
+    expect(r.currentValues(entry).map((v) => v.event.publisher)).toEqual(['alice']);
     expect(changed).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(50);
+    await Promise.resolve();
     expect(entry.signals.size).toBe(0);
-    expect(registry.currentValues(entry)).toEqual([]);
+    expect(r.currentValues(entry)).toEqual([]);
     expect(changed).toHaveBeenCalledTimes(2);
-    deliver('charlie');
-    registry.remove(entry, listener);
+    r.onDeliver(entry, frame(event('charlie')));
+    r.remove(entry, l);
     vi.advanceTimersByTime(1);
     expect(entry.signals.size).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
     await entry.chain;
+  });
+
+  it('refreshes shared state only once per turn even with several listeners', async () => {
+    fakeClock();
+    const changed = vi.fn();
+    const r = registry();
+    const entry = r.add('chat/1', spec, listener({ onValuesChanged: changed }));
+    r.add('chat/1', spec, listener({ onValuesChanged: changed }));
+    r.onDeliver(entry, frame(event('alice'), event('bob')));
+    r.onDeliver(entry, frame(event('charlie')));
+    await entry.chain;
+    expect(changed).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(100);
+    await Promise.resolve();
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(entry.signals.size).toBe(0);
+  });
+
+  it('filters expired late-join snapshots after a blocked handler without dropping KV', async () => {
+    fakeClock();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const r = registry();
+    const entry = r.add('chat/1', spec, listener({ onEvent: () => gate }));
+    r.onSubAck(entry, { topicId: 1n, delivery: DeliveryClass.Unspecified, catchingUp: false, snapshotFollows: false, deliveries: [DeliveryClass.LastValue, DeliveryClass.Ephemeral] });
+    await entry.chain;
+    r.onDeliver(entry, frame(event('alice'), event('bob', { delivery: DeliveryClass.LastValue, name: 'location' })));
+    await Promise.resolve();
+    const snapshot = vi.fn();
+    r.add('chat/1', spec, listener({ onSnapshot: snapshot }));
+    vi.advanceTimersByTime(100);
+    release();
+    await entry.chain;
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    expect(snapshot.mock.calls[0]![0]).toEqual([expect.objectContaining({ delivery: DeliveryClass.LastValue })]);
+    expect(entry.signals.size).toBe(0);
+  });
+
+  it('ages snapshot chunks from receipt and clears incomplete snapshots on close', async () => {
+    fakeClock();
+    const snapshot = vi.fn();
+    const r = registry();
+    const entry = r.add('chat/1', spec, listener({ onSnapshot: snapshot }));
+    r.onSnapshot(entry, { topicId: 1n, snapshotId: 1n, chunk: 0, lastChunk: false, events: [event('old')] });
+    vi.advanceTimersByTime(101);
+    r.onSnapshot(entry, { topicId: 1n, snapshotId: 1n, chunk: 1, lastChunk: true, events: [event('new')] });
+    await entry.chain;
+    expect(r.currentValues(entry).map((v) => v.event.publisher)).toEqual(['new']);
+    expect(snapshot.mock.calls[0]![0]).toEqual([expect.objectContaining({ event: expect.objectContaining({ publisher: 'new' }) })]);
+    r.onSnapshot(entry, { topicId: 1n, snapshotId: 2n, chunk: 0, lastChunk: false, events: [event('unfinished')] });
+    r.close(new RealtimeError(Code.ClientClosed));
+    expect(entry.snapshotBuf).toBeUndefined();
+    expect(entry.signals.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await entry.chain;
+  });
+
+  it('invalidates current state on tombstone, empty snapshot and terminal failure before a handler finishes', async () => {
+    fakeClock();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const r = registry();
+    const changed = vi.fn();
+    const entry = r.add('chat/1', spec, listener({ onEvent: () => gate, onValuesChanged: changed }));
+    r.onDeliver(entry, frame(event('alice')));
+    await Promise.resolve();
+    changed.mockClear();
+    r.onDeliver(entry, frame(event('alice', { tombstone: true })));
+    await Promise.resolve();
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(entry.signals.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    r.onDeliver(entry, frame(event('bob')));
+    await Promise.resolve();
+    changed.mockClear();
+    r.onSnapshot(entry, { topicId: 1n, snapshotId: 1n, chunk: 0, lastChunk: true, events: [] });
+    await Promise.resolve();
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(entry.signals.size).toBe(0);
+    r.onDeliver(entry, frame(event('charlie')));
+    await Promise.resolve();
+    changed.mockClear();
+    r.onSubEnded(entry, Code.Forbidden, 'ended');
+    await Promise.resolve();
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(r.currentValues(entry)).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+    release();
+    await entry.chain;
+  });
+
+  it('allows zero TTL without retaining signals or suppressing live events, rejects infinite TTL', async () => {
+    fakeClock();
+    const onEvent = vi.fn();
+    const r = registry(0);
+    const entry = r.add('chat/1', spec, listener({ onEvent }));
+    r.onDeliver(entry, frame(event('alice')));
+    expect(entry.signals.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await entry.chain;
+    expect(onEvent).toHaveBeenCalledTimes(1);
+    expect(() => registry(Infinity)).toThrow(RangeError);
+    expect(() => resolveOptions({ url: 'https://example.com', token: 'token', signalTtlMs: Infinity })).toThrow(/signalTtlMs/);
   });
 });
