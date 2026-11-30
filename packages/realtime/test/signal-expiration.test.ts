@@ -5,7 +5,7 @@ import { memoryCursorStore } from '../src/engine/cursor-store';
 import { silentLogger } from '../src/shared/logger';
 import { DeliveryClass, OnGap, StartAt, type WireEvent } from '../src/transport';
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => { vi.useRealTimers(); });
 
 describe('signal expiry', () => {
   it('replaces deadlines in place and keeps only one timer', () => {
