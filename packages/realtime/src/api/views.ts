@@ -1,5 +1,6 @@
 import { type Engine, type StoredValue, type TopicEntry, DeliveryClass } from '../engine';
 import type { RealtimeError } from '../shared/errors';
+import { signalNow } from '../shared/signal-clock';
 import { Live } from './live';
 import { toMessage } from './message';
 import type { LiveView, Message, TopicMessage } from './types';
@@ -144,9 +145,9 @@ export class TopicViews {
   }
 
   /** Values changed without a stream event (snapshot, resync). */
-  refreshValues(): void {
+  readonly refreshValues = (): void => {
     for (const v of this.valueViews.values()) v.refresh();
-  }
+  };
 
   /** Shows a stream publish at once, as `pending`. */
   addPending(localId: string, m: Message, retry: () => Promise<void>): void {
@@ -207,7 +208,7 @@ export class TopicViews {
 
   private readValues(event: string | undefined): ReadonlyMap<string, Message> {
     const out = new Map<string, Message>();
-    const cutoff = Date.now() - this.signalTtlMs;
+    const cutoff = signalNow() - this.signalTtlMs;
     const add = (byName: ReadonlyMap<string, ReadonlyMap<string, StoredValue>>, signals: boolean) => {
       for (const [name, byKey] of byName) {
         if (event !== undefined && name !== event) continue;
