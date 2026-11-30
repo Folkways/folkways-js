@@ -84,6 +84,24 @@ typing.dispose();
 ```
 
 Views of the same topic share active state. A passive view address does not retain history; opening a message view does not replay historical events by itself.
+
+### Migrating from 0.1.x
+
+- Keep a view lease open while you need history or current values, or use the view's `subscribe` cleanup function in a UI binding. Open the lease before subscribing if you need the initial replay.
+- Topic handles are addresses, not singleton objects. Compare their names rather than object identity.
+- Headless publishing returns receipts without allocating optimistic messages. Optimistic messages require an active message view. Pending messages have their own budget and settled history is a bounded display window, not durable storage.
+- `for await` consumers apply backpressure. A message is considered processed when the iterator advances or finishes. Handle terminal errors and close subscriptions when no longer needed.
+- An identity change invalidates existing view leases. Acquire new leases for the new session.
+
+### Local resource limits
+
+`client.diagnostics()` returns local, payload-free counts and estimated bytes. It does not make a network request. These are resource counters, not exact JavaScript heap measurements.
+
+Acknowledged publishes reject with `QueueFull` when the pending publish budget is exhausted (defaults: 1,000 operations, 16 MiB, configurable through `pendingPublishes`). Offline or over-budget signals are best effort. Inbound work and partial snapshots share a 4,096-item / 16 MiB budget. Live KV and signal state share an 8,192-item / 16 MiB budget. When inbound or live state limits are exceeded, the affected subscription fails explicitly; recover from the last processed cursor or choose an explicit starting point. Do not assume unprocessed stream events were handled. These limits are independent of the service's quotas.
+
+Message views keep up to 100 settled entries, subject to estimated byte limits (2 MiB per topic and 16 MiB across the client). Old settled display entries may be evicted; pending sends are never silently evicted to admit another optimistic send. The SDK limits view leases to 1,024 per client. The default memory store keeps at most 1,024 inactive cursor entries, in addition to active cursors; after eviction, use an explicit starting position if replay matters. Optional resident cache entries are bounded by their configured byte budget and 256 topics, and may be evicted as whole topics. Persistent adapters have their own on-disk storage lifecycle; cached values are provisional until confirmed by live state.
+
+
 In mixed-type topics, only stream events receive stream sequence numbers. Single-type KV and signal topics can also carry sequence positions. Use the event's `uid` for lasting references such as read receipts, rather than its cursor or display `id`. Signal events have no UID; their unnumbered IDs are best-effort display keys, not durable identifiers.
 
 Event names must contain 1–64 UTF-8 bytes. `defineTopic().rule()` exports a JSON-ready rule with event-local `delivery`, `key_is_publisher` and `ttl_ms` options and `strict_events: true`. Paste the result into the dashboard's topic-rule editor; there are no separate event-option maps.
