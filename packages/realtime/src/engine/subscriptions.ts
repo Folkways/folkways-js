@@ -284,6 +284,9 @@ export interface RegistryOptions {
   onChange: () => void;
   /** Sees every delivered event, in the topic's order, without holding it back. */
   observe?: (e: DeliveredEvent) => void;
+  valuesChanged?: (name: string) => void;
+  viewActive?: (name: string) => void;
+  viewCached?: (name: string, events: DeliveredEvent[], active: boolean) => void;
   /** Recent stream events and kv values kept across reloads. */
   cache?: MessageCache;
   now?: () => number;
@@ -423,6 +426,7 @@ export class SubscriptionRegistry {
       oldest: ack.oldest,
       latest: ack.latest,
     };
+    this.opts.viewActive?.(entry.name);
     this.each(entry, (l) => l.onActive(info));
   }
 
@@ -462,9 +466,8 @@ export class SubscriptionRegistry {
     let fresh = 0;
     if (d.delivery !== DeliveryClass.Unspecified && entry.allowed.length === 0) entry.deliveryClass = d.delivery;
     const now = this.now();
-    for (const incoming of d.events) {
-      const delivery = entry.deliveryOf(incoming, d.delivery);
-      const event = incoming;
+    for (const event of d.events) {
+      const delivery = entry.deliveryOf(event, d.delivery);
       // Only numbered events take part in order, dedup and resume; nodes
       // with mixed delivery support number stream events only, so kv and signal events
       // (seq 0) never look like a gap or a duplicate.
@@ -484,6 +487,7 @@ export class SubscriptionRegistry {
       const delivered: DeliveredEvent = { topic: entry.name, event: retained, delivery, replayed, fromSnapshot: false };
       const gen = entry.positionGen;
       this.run(entry, async () => {
+        if (entry.removed || entry.listeners.size === 0) return;
         this.opts.observe?.(delivered);
         await Promise.all([...entry.listeners].filter((l) => accepts(l.types, delivery)).map((l) => l.onEvent(delivered)));
         if (numbered && delivery === DeliveryClass.Durable) await this.processed(entry, c, gen);
@@ -502,7 +506,7 @@ export class SubscriptionRegistry {
     const chunks = entry.snapshotBuf.chunks;
     entry.snapshotBuf = undefined;
     const now = this.now();
-    const hadSignals = entry.signals.size > 0;
+    const hadValues = entry.signals.size > 0 || entry.kv.size > 0;
     entry.kv.clear();
     this.clearSignals(entry);
     const stateOnly = entry.isStateOnly;
@@ -533,7 +537,7 @@ export class SubscriptionRegistry {
         if (!top || (c.epoch === top.epoch && c.seq > top.seq)) top = c;
       }
     }
-    if (hadSignals) this.queueValuesChanged(entry);
+    if (hadValues) this.queueValuesChanged(entry);
     if (stateOnly) {
       entry.received = top;
       entry.stored = undefined;
@@ -650,9 +654,9 @@ export class SubscriptionRegistry {
 
   private storeValue(entry: TopicEntry, event: WireEvent, delivery: DeliveryClass, now: number, cached = false, observedAt = now, signalExpiresAt = this.signalDeadline(event, delivery, now)): void {
     entry.storeValue(event, delivery, now, cached, signalExpiresAt);
-    if (delivery !== DeliveryClass.Ephemeral) return;
     // Refresh current state independently of application callback completion.
-    this.queueValuesChanged(entry);
+    if (delivery !== DeliveryClass.Durable) this.queueValuesChanged(entry);
+    if (delivery !== DeliveryClass.Ephemeral) return;
     const name = event.name ?? '';
     const publisher = event.publisher;
     const id = JSON.stringify([name, publisher]);
@@ -706,7 +710,7 @@ export class SubscriptionRegistry {
    * Never invoke app code while the registry is mutating subscription state.
    */
   private queueValuesChanged(entry: TopicEntry): void {
-    if (entry.listeners.size === 0) return;
+    if (entry.listeners.size === 0 && !this.opts.valuesChanged) return;
     this.pendingValueChanges.add(entry);
     if (this.valueRefreshQueued) return;
     this.valueRefreshQueued = true;
@@ -716,6 +720,7 @@ export class SubscriptionRegistry {
       this.pendingValueChanges.clear();
       const notified = new Set<() => void>();
       for (const entry of entries) {
+        this.opts.valuesChanged?.(entry.name);
         for (const listener of [...entry.listeners]) {
           if (!entry.listeners.has(listener)) continue;
           const refresh = listener.onValuesChanged;
@@ -744,6 +749,8 @@ export class SubscriptionRegistry {
         ...(fresh ? kv.map((v): DeliveredEvent => ({ topic: entry.name, event: v.event, delivery: v.delivery, replayed: false, fromSnapshot: true, fromCache: true })) : []),
       ];
       this.run(entry, async () => {
+        if (entry.removed) return;
+        this.opts.viewCached?.(entry.name, delivered, entry.everActive);
         await Promise.all([...entry.listeners].map((l) => l.onCached?.(delivered.filter((d) => accepts(l.types, d.delivery)))));
       });
     });

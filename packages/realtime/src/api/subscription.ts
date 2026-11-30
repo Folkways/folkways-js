@@ -13,7 +13,6 @@ import { Code } from '../shared/codes';
 import { RealtimeError } from '../shared/errors';
 import { deliveryName, gapReasonName, toMessage } from './message';
 import type { Delivery, GapEvent, Message, MessageHandler, SubscriptionStatus } from './types';
-import type { TopicViews } from './views';
 
 export type SubscriptionEvents<M> = {
   /** Every event, after the handler ran. */
@@ -48,13 +47,10 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   private allowed: readonly DeliveryClass[] = [];
   private topicClass = DeliveryClass.Unspecified;
   private readonly events?: ReadonlySet<string>;
-  private attached = false;
   private cursorValue?: Cursor;
   private resolveReady!: () => void;
   private rejectReady!: (e: RealtimeError) => void;
   private readonly entry: TopicEntry;
-  /** @internal Shared callback identity allows the registry to refresh a view once. */
-  onValuesChanged?: () => void;
 
   constructor(
     readonly topic: string,
@@ -62,7 +58,6 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     spec: Parameters<Engine['subscribe']>[1],
     private handler: MessageHandler<M> | undefined,
     filter: SubscriptionFilter = {},
-    private views?: TopicViews,
   ) {
     super();
     this.types = filter.types?.length ? filter.types : undefined;
@@ -73,12 +68,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     });
     this.ready.catch(() => {}); // reported through `error` too; never unhandled
     this.onListenerError = (err) => engine.log.error('subscription listener threw', { topic, err });
-    this.onValuesChanged = views?.refreshValues;
     this.entry = engine.subscribe(topic, spec, this);
-    if (this.views) {
-      this.attached = true;
-      this.views.attach(this.entry);
-    }
   }
 
   get status(): SubscriptionStatus {
@@ -144,7 +134,6 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     if (this.isTerminal()) return;
     this.allowed = info.deliveries;
     this.topicClass = info.deliveryClass;
-    this.views?.confirmCached();
     this.setStatus('active');
     this.resolveReady();
   }
@@ -153,8 +142,6 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   async onEvent(d: DeliveredEvent): Promise<void> {
     if (this.isTerminal() || !this.wants(d)) return;
     const m = toMessage(d) as M;
-    // Signal views are refreshed by the registry, not by potentially blocked handlers.
-    if (d.delivery !== DeliveryClass.Ephemeral) this.views?.ingest(m);
     await this.deliver(m);
     if (this.isTerminal()) return;
     if (m.cursor) this.cursorValue = m.cursor;
@@ -165,7 +152,6 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   async onSnapshot(events: DeliveredEvent[]): Promise<void> {
     if (this.isTerminal()) return;
     const messages = events.filter((d) => this.wants(d)).map((d) => toMessage(d) as M);
-    this.views?.refreshValues();
     for (const m of messages) {
       if (this.isTerminal()) return;
       await this.deliver(m);
@@ -184,13 +170,6 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
       latest: g.latest,
       resumed: g.resumed,
     });
-  }
-
-  /** @internal What an earlier page load cached: shown in the topic's views, not handed to the handler. */
-  onCached(events: DeliveredEvent[]): void {
-    if (this.isTerminal() || !this.views) return;
-    for (const d of events) if (this.wants(d) && !d.fromSnapshot) this.views.ingest(toMessage(d));
-    this.views.refreshValues();
   }
 
   /** @internal */
@@ -240,10 +219,6 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     if (this.statusValue === s) return;
     this.statusValue = s;
     if (this.isTerminal()) {
-      if (this.attached) this.views?.detach(this.entry);
-      this.attached = false;
-      this.views = undefined;
-      this.onValuesChanged = undefined;
       this.handler = undefined;
     }
     this.emit('status', s);

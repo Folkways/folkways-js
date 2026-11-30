@@ -109,6 +109,10 @@ export type EngineEvents = {
   flow: (state: FlowState, retryAfterMs: number) => void;
   /** Every event delivered on any topic (for `client.on`). */
   delivered: (e: DeliveredEvent) => void;
+  viewValuesChanged: (name: string) => void;
+  viewActive: (name: string) => void;
+  viewCached: (name: string, events: DeliveredEvent[], active: boolean) => void;
+  viewReset: (closed: boolean) => void;
   /** A publish restored from the outbox after a reload settled (`error` set when it failed or was too old). */
   outboxSettled: (topic: string, error?: RealtimeError) => void;
   /** `updateToken()` switched identity: the old identity's local data must go. */
@@ -177,6 +181,9 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
       logger: cfg.logger,
       onChange: () => this.session?.syncSubscriptions(),
       observe: (d) => this.emit('delivered', d),
+      valuesChanged: (name) => this.emit('viewValuesChanged', name),
+      viewActive: (name) => this.emit('viewActive', name),
+      viewCached: (name, events, active) => this.emit('viewCached', name, events, active),
       cache: cfg.cache ? new MessageCache(this.store, cfg.cache, cfg.logger, cfg.cipher) : undefined,
     });
     this.publishes = new PublishQueue(
@@ -313,6 +320,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.removeWakeListeners();
     this.publishes.close(err);
     this.registry.close(err);
+    this.emit('viewReset', true);
     this.setState('closed');
     this.rejectWaiters(err);
     await this.loop;
@@ -366,6 +374,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     const err = localError(Code.IdentityChanged, 'the token is for another identity');
     this.publishes.rejectAll(err);
     this.registry.close(err);
+    this.emit('viewReset', false);
     // One user never sees another's cache on a shared device.
     const old = this.store.prefix;
     this.store.unsetScope();

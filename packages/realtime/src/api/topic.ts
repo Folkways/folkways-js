@@ -10,7 +10,7 @@ import { validTtlMs } from './ttl';
 import type {
   Delivery,
   EventMap,
-  LiveView,
+  TopicView,
   Message,
   MessageHandler,
   MessageOf,
@@ -20,7 +20,7 @@ import type {
   SubscribeOptions,
   TopicMessage,
 } from './types';
-import { TopicViews, type ValuesView } from './views';
+import type { ViewRegistry, ValuesView } from './views';
 
 function invalid(message: string, topic: string): RealtimeError {
   return new RealtimeError(Code.InvalidArgument, { message, topic, local: true });
@@ -77,29 +77,27 @@ export function toReceipt(topic: string, delivery: Delivery, ack: PubAck): Publi
 /**
  * A room: one topic, many named events. Each event is a `stream`, `kv` or
  * `signal` event, chosen per publish (or fixed by the topic's definition).
- * Get it with `client.topic(name)`; handles are cached by name.
+ * Get it with `client.topic(name)`; handles are lightweight addresses, not cached by name.
  */
 export class Topic<E extends EventMap = EventMap, S extends keyof E & string = never> {
-  private readonly views: TopicViews;
+  private messageView?: TopicView<readonly TopicMessage<E[keyof E & string], keyof E & string>[]>;
   private defined?: Readonly<Record<string, { readonly delivery: Delivery; readonly ttlMs?: number }>>;
 
   /** @internal */
   constructor(
     readonly name: string,
     protected readonly engine: Engine,
-    protected readonly signalTtlMs: number,
-  ) {
-    this.views = new TopicViews(name, engine);
-  }
+    private readonly views: ViewRegistry,
+  ) {}
 
   /**
    * Recent stream events (up to 100) as a live view, including this
    * client's sends: `pending` at once, `sent` on the node's receipt,
-   * `failed` with a `retry()`. Filled while a subscription of this handle is
-   * active (sends show either way).
+   * `failed` with a `retry()`. Open a lease or subscribe to the view before
+   * publishing or receiving; passive addresses keep no history.
    */
-  get messages(): LiveView<readonly TopicMessage<E[keyof E & string], keyof E & string>[]> {
-    return this.views.messages as unknown as LiveView<readonly TopicMessage<E[keyof E & string], keyof E & string>[]>;
+  get messages(): TopicView<readonly TopicMessage<E[keyof E & string], keyof E & string>[]> {
+    return this.messageView ??= this.views.messages(this.name) as TopicView<readonly TopicMessage<E[keyof E & string], keyof E & string>[]>;
   }
 
   /**
@@ -107,10 +105,10 @@ export class Topic<E extends EventMap = EventMap, S extends keyof E & string = n
    * signals by publisher (while their estimated lifetime remains). Without an event name,
    * every value of the topic keyed `name/key` (e.g. a `$presence/…` topic,
    * whose entries have no name, keeps plain keys). Filled while a
-   * subscription of this handle is active.
+   * subscription of this name is active and the view has a lease.
    */
   values<K extends keyof E & string>(event?: K): ValuesView {
-    return this.views.values(event);
+    return this.views.values(this.name, event);
   }
 
   /**
@@ -138,22 +136,25 @@ export class Topic<E extends EventMap = EventMap, S extends keyof E & string = n
         (err) => this.engine.log.debug('signal not sent', { topic: this.name, err }),
       );
     }
-    if (delivery === 'kv') return this.send(body, delivery, opts.signal);
-    // Stream: show the send at once, then settle it in place.
+    const view = this.views.get(this.name);
+    if (delivery === 'kv' || !view?.hasMessages) return this.send(body, delivery, opts.signal);
+    const generation = view.generation;
+    // Only an explicitly owned message view shows optimistic sends.
     const localId = `local:${format128(body.idempotencyKey!)}`;
     const attempt = (): Promise<PublishReceipt> =>
       this.send(body, delivery, opts.signal).then(
         (r) => {
-          this.views.acked(localId, r);
+          if (view.generation === generation) view.acked(localId, r);
           return r;
         },
         (err: RealtimeError) => {
-          this.views.failed(localId, err);
+          if (view.generation === generation) view.failed(localId, err);
           throw err;
         },
       );
-    this.views.addPending(localId, this.pendingMessage(event, data, body, localId), async () => {
-      this.views.retrying(localId);
+    view.addPending(localId, this.pendingMessage(event, data, body, localId), async () => {
+      if (view.generation !== generation) throw new RealtimeError(Code.Aborted, { topic: this.name, message: 'view lease ended', local: true });
+      view.retrying(localId);
       await attempt();
     });
     return attempt();
@@ -178,7 +179,6 @@ export class Topic<E extends EventMap = EventMap, S extends keyof E & string = n
       toSpec(opts, this.name),
       handler,
       { types: opts?.types?.map(deliveryCode), events: opts?.events },
-      this.views,
     );
   }
 
@@ -214,6 +214,7 @@ export class Topic<E extends EventMap = EventMap, S extends keyof E & string = n
 
   /** @internal Applies a `defineTopic()` event map to this handle. */
   define(events: Readonly<Record<string, { readonly delivery: Delivery; readonly ttlMs?: number }>>): void {
+    if (this.defined) throw invalid('topic definition is already set', this.name);
     this.defined = events;
   }
 

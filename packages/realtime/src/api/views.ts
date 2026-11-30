@@ -1,116 +1,146 @@
-import { type Engine, type StoredValue, type TopicEntry, DeliveryClass } from '../engine';
+import { type Engine, type StoredValue, DeliveryClass } from '../engine';
 import type { RealtimeError } from '../shared/errors';
 import { signalNow } from '../shared/signal-clock';
 import { Live } from './live';
 import { toMessage } from './message';
-import type { LiveView, Message, TopicMessage } from './types';
+import type { LiveView, Message, TopicMessage, TopicView, ViewLease } from './types';
 
 /** Stream events kept in `topic.messages`, oldest dropped first. */
 export const MESSAGE_WINDOW = 100;
 
 type Entry = TopicMessage & { readonly localId?: string; readonly ackedId?: string };
 
-/**
- * `topic.values(event)`: a ReadonlyMap of the current values that is also a
- * live view. kv values are keyed by key, signals by publisher (only those
- * within their server-derived or fallback lifetime).
- */
-export class ValuesView implements ReadonlyMap<string, Message>, LiveView<ReadonlyMap<string, Message>> {
-  private readonly live: Live<ReadonlyMap<string, Message>>;
+const EMPTY_MESSAGES: readonly TopicMessage[] = Object.freeze([]);
+const EMPTY_VALUES: ReadonlyMap<string, Message> = new Map();
 
-  /** @internal */
-  constructor(
-    private readonly read: () => ReadonlyMap<string, Message>,
-    onError: (err: unknown) => void,
-  ) {
-    this.live = new Live<ReadonlyMap<string, Message>>(read(), onError);
-  }
+function port<T>(read: () => T, open: () => ViewLease<T>): TopicView<T> {
+  return {
+    getSnapshot: read,
+    open,
+    subscribe(listener) {
+      const lease = open();
+      const off = lease.subscribe(listener);
+      return () => { off(); lease.dispose(); };
+    },
+  };
+}
 
-  readonly getSnapshot = (): ReadonlyMap<string, Message> => this.live.getSnapshot();
-  readonly subscribe = (listener: () => void): (() => void) => this.live.subscribe(listener);
+/** A passive view address. Calling open() or subscribe() acquires ownership. */
+export class ValuesView implements ReadonlyMap<string, Message>, TopicView<ReadonlyMap<string, Message>> {
+  constructor(private readonly view: TopicView<ReadonlyMap<string, Message>>) {}
+  readonly getSnapshot = (): ReadonlyMap<string, Message> => this.view.getSnapshot();
+  readonly subscribe = (listener: () => void): (() => void) => this.view.subscribe(listener);
+  readonly open = (): ViewLease<ReadonlyMap<string, Message>> => this.view.open();
 
-  /** @internal Recomputes the snapshot; expiry is managed by the registry. */
-  refresh(): void {
-    this.live.set(this.read());
-  }
-
-  get size(): number {
-    return this.getSnapshot().size;
-  }
-  get(key: string): Message | undefined {
-    return this.getSnapshot().get(key);
-  }
-  has(key: string): boolean {
-    return this.getSnapshot().has(key);
-  }
-  keys(): MapIterator<string> {
-    return this.getSnapshot().keys();
-  }
-  values(): MapIterator<Message> {
-    return this.getSnapshot().values();
-  }
-  entries(): MapIterator<[string, Message]> {
-    return this.getSnapshot().entries();
-  }
+  get size(): number { return this.getSnapshot().size; }
+  get(key: string): Message | undefined { return this.getSnapshot().get(key); }
+  has(key: string): boolean { return this.getSnapshot().has(key); }
+  keys(): MapIterator<string> { return this.getSnapshot().keys(); }
+  values(): MapIterator<Message> { return this.getSnapshot().values(); }
+  entries(): MapIterator<[string, Message]> { return this.getSnapshot().entries(); }
   forEach(fn: (value: Message, key: string, map: ReadonlyMap<string, Message>) => void): void {
     this.getSnapshot().forEach(fn);
   }
-  [Symbol.iterator](): MapIterator<[string, Message]> {
-    return this.entries();
-  }
+  [Symbol.iterator](): MapIterator<[string, Message]> { return this.entries(); }
 }
 
+type ValueSlot = { live: Live<ReadonlyMap<string, Message>>; refs: number; event?: string };
+type LeaseDisposer = () => void;
+
 /**
- * The live state of one topic handle: recent stream events (with this
- * client's sends, optimistically) and the current values per event name.
- * Fed by the handle's subscriptions; empty until one is active.
+ * Shared live state for one topic name. Exists only while a view owns it.
  */
 export class TopicViews {
   readonly messages: Live<readonly TopicMessage[]>;
   private list: Entry[] = [];
-  /** Entries of this handle's active subscriptions, with how many use each. */
-  private readonly entries = new Map<TopicEntry, number>();
-  private readonly valueViews = new Map<string, ValuesView>();
+  private messageRefs = 0;
+  private messageGeneration = 0;
+  private readonly valueViews = new Map<string, ValueSlot>();
+  private readonly leases = new Set<LeaseDisposer>();
 
   constructor(
     private readonly topic: string,
     private readonly engine: Engine,
+    private readonly onEmpty: () => void,
   ) {
-    this.messages = new Live<readonly TopicMessage[]>([], this.onError);
+    this.messages = new Live<readonly TopicMessage[]>(EMPTY_MESSAGES, this.onError);
   }
 
   private readonly onError = (err: unknown) => this.engine.log.error('view listener threw', { topic: this.topic, err });
 
-  /** `topic.values(event)`; without an event name, every value of the topic, keyed `name/key`. */
-  values(event?: string): ValuesView {
-    const k = event ?? '\0all';
-    let v = this.valueViews.get(k);
-    if (!v) {
-      v = new ValuesView(
-        () => this.readValues(event),
-        this.onError,
-      );
-      this.valueViews.set(k, v);
+  get hasMessages(): boolean { return this.messageRefs > 0; }
+  get generation(): number { return this.messageGeneration; }
+  get empty(): boolean { return !this.hasMessages && this.valueViews.size === 0; }
+
+  private lease<T>(live: Live<T>, empty: T, release: () => void): ViewLease<T> {
+    let disposed = false;
+    const listeners = new Set<() => void>();
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      this.leases.delete(dispose);
+      for (const off of listeners) off();
+      listeners.clear();
+      release();
+      if (this.empty) this.onEmpty();
+    };
+    this.leases.add(dispose);
+    return {
+      getSnapshot: () => disposed ? empty : live.getSnapshot(),
+      subscribe(listener) {
+        if (disposed) return () => {};
+        const off = live.subscribe(listener);
+        listeners.add(off);
+        return () => { listeners.delete(off); off(); };
+      },
+      dispose,
+    };
+  }
+
+  openMessages(): ViewLease<readonly TopicMessage[]> {
+    this.messageRefs++;
+    return this.lease(this.messages, EMPTY_MESSAGES, () => {
+      if (--this.messageRefs === 0) {
+        this.messageGeneration++;
+        this.list = [];
+        this.messages.set(EMPTY_MESSAGES);
+      }
+    });
+  }
+
+  values(event?: string): ReadonlyMap<string, Message> {
+    return this.valueViews.get(event ?? '\\0all')?.live.getSnapshot() ?? EMPTY_VALUES;
+  }
+
+  openValues(event?: string): ViewLease<ReadonlyMap<string, Message>> {
+    const key = event ?? '\\0all';
+    let slot = this.valueViews.get(key);
+    if (!slot) {
+      slot = { live: new Live(this.readValues(event), this.onError), refs: 0, event };
+      this.valueViews.set(key, slot);
     }
-    return v;
+    const owner = slot;
+    owner.refs++;
+    return this.lease(owner.live, EMPTY_VALUES, () => {
+      if (--owner.refs === 0) {
+        this.valueViews.delete(key);
+        owner.live.set(EMPTY_VALUES);
+      }
+    });
   }
 
-  /** A subscription of this handle became active on `entry`. */
-  attach(entry: TopicEntry): void {
-    this.entries.set(entry, (this.entries.get(entry) ?? 0) + 1);
-    this.refreshValues();
-  }
-
-  detach(entry: TopicEntry): void {
-    const n = this.entries.get(entry);
-    if (n === undefined) return;
-    if (n > 1) this.entries.set(entry, n - 1);
-    else this.entries.delete(entry);
-    this.refreshValues();
+  /** Invalidate leases and their snapshots on identity change or terminal close. */
+  dispose(): void {
+    this.messageGeneration++;
+    this.list = [];
+    this.messages.set(EMPTY_MESSAGES);
+    for (const slot of this.valueViews.values()) slot.live.set(EMPTY_VALUES);
+    for (const dispose of [...this.leases]) dispose();
   }
 
   /** A delivered event: stream events go to `messages`, others refresh the values. */
   ingest(m: Message): void {
+    if (!this.hasMessages) return;
     if (m.delivery !== 'stream') {
       this.refreshValues();
       return;
@@ -145,11 +175,12 @@ export class TopicViews {
 
   /** Values changed without a stream event (snapshot, resync). */
   readonly refreshValues = (): void => {
-    for (const v of this.valueViews.values()) v.refresh();
+    for (const slot of this.valueViews.values()) slot.live.set(this.readValues(slot.event));
   };
 
   /** Shows a stream publish at once, as `pending`. */
   addPending(localId: string, m: Message, retry: () => Promise<void>): void {
+    if (!this.hasMessages) return;
     this.commit([...this.list, { ...m, localId, status: 'pending', retry }]);
   }
 
@@ -219,8 +250,8 @@ export class TopicViews {
         }
       }
     };
-    for (const entry of this.entries.keys()) {
-      if (entry.removed) continue;
+    const entry = this.engine.registry.get(this.topic);
+    if (entry && !entry.removed && entry.listeners.size > 0) {
       const { kv, signals } = this.engine.values(entry);
       add(kv, false);
       add(signals, true);
@@ -228,4 +259,48 @@ export class TopicViews {
     return out;
   }
 
+}
+
+/** The client owns active view state, never topic handles or passive view addresses. */
+export class ViewRegistry {
+  private readonly states = new Map<string, TopicViews>();
+  private closed = false;
+  constructor(private readonly engine: Engine) {}
+
+  get(name: string): TopicViews | undefined { return this.states.get(name); }
+  get size(): number { return this.states.size; }
+
+  private acquire(name: string): TopicViews {
+    if (this.closed) throw new Error('client closed');
+    let state = this.states.get(name);
+    if (!state) {
+      const owner = new TopicViews(name, this.engine, () => {
+        if (this.states.get(name) === owner && owner.empty) this.states.delete(name);
+      });
+      this.states.set(name, owner);
+      state = owner;
+    }
+    return state;
+  }
+
+  messages(name: string): TopicView<readonly TopicMessage[]> {
+    return port(
+      () => this.get(name)?.messages.getSnapshot() ?? EMPTY_MESSAGES,
+      () => this.acquire(name).openMessages(),
+    );
+  }
+
+  values(name: string, event?: string): ValuesView {
+    return new ValuesView(port(
+      () => this.get(name)?.values(event) ?? EMPTY_VALUES,
+      () => this.acquire(name).openValues(event),
+    ));
+  }
+
+  clear(closed = false): void {
+    this.closed = closed;
+    const states = [...this.states.values()];
+    this.states.clear();
+    for (const state of states) state.dispose();
+  }
 }

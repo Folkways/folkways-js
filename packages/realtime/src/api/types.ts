@@ -40,6 +40,12 @@ export interface LiveView<T> {
   subscribe(listener: () => void): () => void;
 }
 
+/** Explicit ownership of a topic view. Dispose when the consumer no longer needs it. */
+export interface ViewLease<T> extends LiveView<T> { dispose(): void; }
+
+/** A passive view address. open() acquires a lease; subscribe() owns one until cleanup. */
+export interface TopicView<T> extends LiveView<T> { open(): ViewLease<T>; }
+
 // ---------------------------------------------------------------- session
 
 /** What `connect()` resolves with. The token string itself is never kept here. */

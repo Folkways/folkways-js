@@ -17,6 +17,8 @@ export type {
   GapEvent,
   GapReasonName,
   LiveView,
+  TopicView,
+  ViewLease,
   Message,
   MessageHandler,
   MessageOf,
