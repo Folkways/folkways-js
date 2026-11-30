@@ -17,6 +17,7 @@ import {
 } from '../transport';
 import type { MessageCache } from './cache';
 import type { CursorStore } from './cursor-store';
+import { ExpiryScheduler } from './expiry-scheduler';
 
 /** How a subscription starts when there is no cursor to resume from. */
 export interface SubscribeSpec {
@@ -74,6 +75,8 @@ export interface TopicListener {
   onEnded(err: RealtimeError): void | Promise<void>;
   /** Stream events and values an earlier page load cached, before the node answers. */
   onCached?(events: DeliveredEvent[]): void | Promise<void>;
+  /** Current signal values expired without a new wire event. */
+  onValuesChanged?(): void;
 }
 
 export type WireState = 'idle' | 'subscribing' | 'active';
@@ -272,6 +275,7 @@ export interface RegistryOptions {
   /** Recent stream events and kv values kept across reloads. */
   cache?: MessageCache;
   now?: () => number;
+  signalTtlMs?: number;
 }
 
 /** Subscribe errors worth retrying on the same session. */
@@ -283,14 +287,21 @@ const TRANSIENT = new Set<number>([Code.RateLimited, Code.Internal, Code.Overloa
  * feed it replies; it binds names to topic ids, drops duplicates, assembles
  * snapshots, keeps state-topic values and runs listener callbacks in order.
  */
+interface SignalExpiry { entry: TopicEntry; name: string; publisher: string; }
+
 export class SubscriptionRegistry {
   private readonly byName = new Map<string, TopicEntry>();
   private readonly byId = new Map<bigint, TopicEntry>();
   private unsubscribes: TopicEntry[] = [];
   private readonly now: () => number;
+  private readonly signalTtlMs: number;
+  private readonly expiry: ExpiryScheduler<SignalExpiry>;
+  private readonly expiryKeys = new Map<TopicEntry, Map<string, SignalExpiry>>();
 
   constructor(private readonly opts: RegistryOptions) {
     this.now = opts.now ?? Date.now;
+    this.signalTtlMs = opts.signalTtlMs ?? 5_000;
+    this.expiry = new ExpiryScheduler(this.now, (keys) => this.expireSignals(keys));
   }
 
   entries(): TopicEntry[] {
@@ -445,7 +456,7 @@ export class SubscriptionRegistry {
         entry.received = c;
       }
       fresh++;
-      entry.storeValue(event, delivery, now);
+      this.storeValue(entry, event, delivery, now);
       if (delivery === DeliveryClass.Durable && numbered) this.opts.cache?.addMessage(entry.name, event);
       else if (delivery === DeliveryClass.LastValue) this.opts.cache?.setValues(entry.name, entry.kvList());
       const delivered: DeliveredEvent = { topic: entry.name, event, delivery, replayed, fromSnapshot: false };
@@ -470,7 +481,7 @@ export class SubscriptionRegistry {
     entry.snapshotBuf = undefined;
     const now = this.now();
     entry.kv.clear();
-    entry.signals.clear();
+    this.clearSignals(entry);
     const stateOnly = entry.isStateOnly;
     if (stateOnly) {
       // The snapshot replaces the whole topic, so every position from before
@@ -487,7 +498,7 @@ export class SubscriptionRegistry {
     const delivered: DeliveredEvent[] = [];
     for (const event of events) {
       const delivery = entry.deliveryOf(event);
-      entry.storeValue(event, delivery, now);
+      this.storeValue(entry, event, delivery, now);
       if (!event.tombstone) delivered.push({ topic: entry.name, event, delivery, replayed: false, fromSnapshot: true });
       if (event.seq === 0n) continue;
       const c = { epoch: event.epoch, seq: event.seq };
@@ -580,7 +591,8 @@ export class SubscriptionRegistry {
     const out: DeliveredEvent[] = [];
     for (const maps of [entry.kv, entry.signals]) {
       for (const byKey of maps.values()) {
-        for (const { event, delivery } of byKey.values()) {
+        for (const { event, delivery, receivedAt } of byKey.values()) {
+          if (delivery === DeliveryClass.Ephemeral && receivedAt + this.signalTtlMs <= this.now()) continue;
           out.push({ topic: entry.name, event, delivery, replayed: false, fromSnapshot: true });
         }
       }
@@ -590,6 +602,54 @@ export class SubscriptionRegistry {
 
   // ------------------------------------------------------------ internals
 
+  private storeValue(entry: TopicEntry, event: WireEvent, delivery: DeliveryClass, now: number, cached = false): void {
+    entry.storeValue(event, delivery, now, cached);
+    if (delivery !== DeliveryClass.Ephemeral) return;
+    const name = event.name ?? '';
+    const publisher = event.publisher;
+    const id = JSON.stringify([name, publisher]);
+    let keys = this.expiryKeys.get(entry);
+    const existing = keys?.get(id);
+    if (event.tombstone) {
+      if (existing) this.expiry.delete(existing);
+      keys?.delete(id);
+      if (keys?.size === 0) this.expiryKeys.delete(entry);
+      return;
+    }
+    if (!keys) this.expiryKeys.set(entry, (keys = new Map()));
+    const key = existing ?? { entry, name, publisher };
+    keys.set(id, key);
+    // The current protocol does not carry an authoritative expiry timestamp.
+    // Preserve the existing local receipt-time TTL until that is available.
+    this.expiry.set(key, now + this.signalTtlMs);
+  }
+
+  private clearSignals(entry: TopicEntry): void {
+    const keys = this.expiryKeys.get(entry);
+    if (keys) for (const key of keys.values()) this.expiry.delete(key);
+    this.expiryKeys.delete(entry);
+    entry.signals.clear();
+  }
+
+  private expireSignals(keys: readonly SignalExpiry[]): void {
+    const changed = new Set<TopicEntry>();
+    for (const { entry, name, publisher } of keys) {
+      const ids = this.expiryKeys.get(entry);
+      ids?.delete(JSON.stringify([name, publisher]));
+      if (ids?.size === 0) this.expiryKeys.delete(entry);
+      const values = entry.signals.get(name);
+      if (values?.delete(publisher)) changed.add(entry);
+      if (values?.size === 0) entry.signals.delete(name);
+    }
+    for (const entry of changed) {
+      if (entry.removed) continue;
+      for (const listener of [...entry.listeners]) {
+        try { listener.onValuesChanged?.(); }
+        catch (err) { this.opts.logger.error('value listener failed', { topic: entry.name, err }); }
+      }
+    }
+  }
+
   /** Hands listeners what an earlier page load cached, until the node answers. */
   private loadCached(entry: TopicEntry): void {
     const cache = this.opts.cache;
@@ -598,7 +658,7 @@ export class SubscriptionRegistry {
       if (entry.removed || (messages.length === 0 && values.length === 0)) return;
       const now = this.now();
       const fresh = !entry.everActive;
-      if (fresh) for (const v of values) entry.storeValue(v.event, v.delivery, now, true);
+      if (fresh) for (const v of values) this.storeValue(entry, v.event, v.delivery, now, true);
       const delivered: DeliveredEvent[] = [
         ...messages.map((event): DeliveredEvent => ({ topic: entry.name, event, delivery: entry.deliveryOf(event, DeliveryClass.Durable), replayed: true, fromSnapshot: false, fromCache: true })),
         ...(fresh ? values.map((v): DeliveredEvent => ({ topic: entry.name, event: v.event, delivery: v.delivery, replayed: false, fromSnapshot: true, fromCache: true })) : []),
@@ -616,6 +676,7 @@ export class SubscriptionRegistry {
 
   private drop(entry: TopicEntry): void {
     entry.removed = true;
+    this.clearSignals(entry);
     if (this.byName.get(entry.name) === entry) this.byName.delete(entry.name);
     if (entry.topicId !== undefined && this.byId.get(entry.topicId) === entry) this.byId.delete(entry.topicId);
   }
