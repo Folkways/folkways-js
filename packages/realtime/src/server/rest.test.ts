@@ -203,6 +203,17 @@ describe('Folkways.Rest', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it('rejects kv delivery to a personal topic before sending', async () => {
+    const node = fakeNode(() => { throw new Error('must not be called'); });
+    const api = rest({ fetch: node.fetch });
+    for (const opts of [{ delivery: 'kv' as const }, { delivery: 'kv' as const, key: 'k' }, { delivery: 'kv' as const, remove: true }]) {
+      await expect(api.publish('$user/alice', 'notice', 'x', opts)).rejects.toMatchObject({
+        code: Code.InvalidArgument, local: true, message: expect.stringContaining('stream events only'),
+      });
+    }
+    expect(node.calls).toHaveLength(0);
+  });
+
   it('preserves a service denial for personal topics without widening token rights or retrying', async () => {
     const target = '$user/user:42';
     const node = fakeNode((f, token) => {

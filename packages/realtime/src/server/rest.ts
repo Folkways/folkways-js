@@ -204,6 +204,9 @@ export class Rest {
     if (nameError) throw new RealtimeError(Code.InvalidArgument, { message: nameError, topic, local: true });
     const delivery = opts.delivery ?? 'stream';
     if (delivery === 'signal') throw new RealtimeError(Code.InvalidArgument, { message: 'signals are for live clients; publish stream or kv events from a server', topic, local: true });
+    if (topic.startsWith('$user/') && delivery !== 'stream') {
+      throw new RealtimeError(Code.InvalidArgument, { message: 'personal topics ($user/…) carry stream events only', topic, local: true });
+    }
     const idempotencyKey = opts.idempotencyKey !== undefined ? parse128(opts.idempotencyKey) : random128();
     if (!idempotencyKey) throw new RealtimeError(Code.InvalidArgument, { message: 'idempotencyKey must be 32 hex digits or a UUID', topic, local: true });
     const { payload, contentType } = opts.remove ? { payload: new Uint8Array(0), contentType: 0 } : encodePayload(data, opts.contentType);
