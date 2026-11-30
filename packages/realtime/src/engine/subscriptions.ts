@@ -747,7 +747,9 @@ export class SubscriptionRegistry {
 
   private drop(entry: TopicEntry): void {
     entry.removed = true;
+    entry.positionGen++;
     entry.snapshotBuf = undefined;
+    entry.kv.clear();
     this.clearSignals(entry);
     // Even if a handler is blocked, a retained view must drop the removed entry.
     this.queueValuesChanged(entry);

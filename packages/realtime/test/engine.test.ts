@@ -716,6 +716,37 @@ describe('subscribe', () => {
     expect(sub.cursor).toEqual({ epoch: EPOCH, seq: 2n });
   });
 
+  it('releases a pending subscription and rejects its ready promise on unsubscribe', async () => {
+    const { c } = await connected();
+    const sub = c.topic('chat/pending').subscribe();
+    await sub.unsubscribe();
+    await expect(sub.ready).rejects.toMatchObject({ code: Code.Aborted });
+    expect(sub.status).toBe('closed');
+  });
+
+  it('does not advance a closed subscription cursor when its handler finishes late', async () => {
+    const { c, conn } = await connected();
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    let started = false;
+    const sub = c.topic('chat/lobby').subscribe(async () => {
+      started = true;
+      await blocked;
+    });
+    const s = await conn.next('subscribe');
+    conn.reply(s.corr, { type: 'subAck', topicId: 7n, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [] });
+    await sub.ready;
+    conn.reply(0n, { type: 'deliver', topicId: 7n, delivery: DeliveryClass.Durable, replayed: false, events: [event(7n, EPOCH, 1n, 'one')] });
+    try {
+      await until(() => started);
+      await sub.unsubscribe();
+    } finally {
+      release();
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sub.cursor).toBeUndefined();
+  });
+
   it('resubscribes after a reconnect from the last cursor', async () => {
     const { fake, c, conn } = await connected();
     const got: Message[] = [];

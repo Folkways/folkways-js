@@ -9,7 +9,8 @@ import {
 } from '../engine';
 import type { Cursor } from '../shared/cursor';
 import { Emitter } from '../shared/emitter';
-import type { RealtimeError } from '../shared/errors';
+import { Code } from '../shared/codes';
+import { RealtimeError } from '../shared/errors';
 import { deliveryName, gapReasonName, toMessage } from './message';
 import type { Delivery, GapEvent, Message, MessageHandler, SubscriptionStatus } from './types';
 import type { TopicViews } from './views';
@@ -53,15 +54,15 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   private rejectReady!: (e: RealtimeError) => void;
   private readonly entry: TopicEntry;
   /** @internal Shared callback identity allows the registry to refresh a view once. */
-  readonly onValuesChanged?: () => void;
+  onValuesChanged?: () => void;
 
   constructor(
     readonly topic: string,
     private readonly engine: Engine,
     spec: Parameters<Engine['subscribe']>[1],
-    private readonly handler: MessageHandler<M> | undefined,
+    private handler: MessageHandler<M> | undefined,
     filter: SubscriptionFilter = {},
-    private readonly views?: TopicViews,
+    private views?: TopicViews,
   ) {
     super();
     this.types = filter.types?.length ? filter.types : undefined;
@@ -100,6 +101,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     if (this.isTerminal()) return;
     this.engine.unsubscribe(this.entry, this);
     this.setStatus('closed');
+    this.rejectReady(new RealtimeError(Code.Aborted, { topic: this.topic, message: 'subscription closed before ready', local: true }));
     this.removeAllListeners();
   }
 
@@ -154,6 +156,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     // Signal views are refreshed by the registry, not by potentially blocked handlers.
     if (d.delivery !== DeliveryClass.Ephemeral) this.views?.ingest(m);
     await this.deliver(m);
+    if (this.isTerminal()) return;
     if (m.cursor) this.cursorValue = m.cursor;
     this.emit('message', m);
   }
@@ -163,8 +166,11 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     if (this.isTerminal()) return;
     const messages = events.filter((d) => this.wants(d)).map((d) => toMessage(d) as M);
     this.views?.refreshValues();
-    for (const m of messages) await this.deliver(m);
-    this.emit('snapshot', messages);
+    for (const m of messages) {
+      if (this.isTerminal()) return;
+      await this.deliver(m);
+    }
+    if (!this.isTerminal()) this.emit('snapshot', messages);
   }
 
   /** @internal */
@@ -199,6 +205,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     this.rejectReady(err);
     if (this.listenerCount('error') > 0) this.emit('error', err);
     else this.engine.log.warn('subscription failed', { topic: this.topic, code: err.codeName, reason: err.message });
+    this.removeAllListeners();
   }
 
   /** @internal */
@@ -207,6 +214,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     this.setStatus('ended');
     this.rejectReady(err);
     this.emit('ended', err);
+    this.removeAllListeners();
   }
 
   private wants(d: DeliveredEvent): boolean {
@@ -218,6 +226,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     try {
       await this.handler(m);
     } catch (err) {
+      if (this.isTerminal()) return;
       if (this.listenerCount('error') > 0) this.emit('error', err as Error);
       else this.engine.log.error('message handler threw', { topic: this.topic, err });
     }
@@ -230,9 +239,12 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   private setStatus(s: SubscriptionStatus): void {
     if (this.statusValue === s) return;
     this.statusValue = s;
-    if (this.attached && this.isTerminal()) {
+    if (this.isTerminal()) {
+      if (this.attached) this.views?.detach(this.entry);
       this.attached = false;
-      this.views?.detach(this.entry);
+      this.views = undefined;
+      this.onValuesChanged = undefined;
+      this.handler = undefined;
     }
     this.emit('status', s);
   }
