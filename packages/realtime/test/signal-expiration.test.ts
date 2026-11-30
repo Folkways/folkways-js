@@ -195,6 +195,43 @@ describe('signal expiry', () => {
     await entry.chain;
   });
 
+  it('uses elapsed time across wall-clock jumps and reconnects', async () => {
+    fakeClock();
+    const r = new SubscriptionRegistry({
+      cursorStore: memoryCursorStore(), logger: silentLogger, onChange() {}, signalTtlMs: 100,
+    });
+    const entry = r.add('chat/1', spec, listener());
+    r.onDeliver(entry, frame(event('alice')));
+    vi.advanceTimersByTime(40);
+    vi.setSystemTime(-60_000);
+    r.sessionLost();
+    expect(r.currentValues(entry)).toHaveLength(1);
+    vi.advanceTimersByTime(60);
+    expect(r.currentValues(entry)).toEqual([]);
+    expect(entry.signals.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await entry.chain;
+  });
+
+  it('rechecks a wire snapshot when it finally reaches a blocked callback chain', async () => {
+    fakeClock();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const snapshot = vi.fn();
+    const r = registry();
+    const entry = r.add('chat/1', spec, listener({ onEvent: () => gate, onSnapshot: snapshot }));
+    r.onDeliver(entry, frame(event('first')));
+    await Promise.resolve();
+    r.onSnapshot(entry, { topicId: 1n, snapshotId: 1n, chunk: 0, lastChunk: true, events: [
+      event('expired'), event('kv', { delivery: DeliveryClass.LastValue, name: 'location' }),
+    ] });
+    vi.advanceTimersByTime(100);
+    release();
+    await entry.chain;
+    expect(snapshot.mock.calls[0]![0]).toEqual([expect.objectContaining({ delivery: DeliveryClass.LastValue })]);
+    expect(entry.signals.size).toBe(0);
+  });
+
   it('allows zero TTL without retaining signals or suppressing live events, rejects infinite TTL', async () => {
     fakeClock();
     const onEvent = vi.fn();
