@@ -119,9 +119,18 @@ Repeat the same request after a partial failure to recover unsent invitations wi
 The backend SDK exposes `issued.jti` on the result of `createToken()`. Keep the token identifier and expiration in your application's authorized session records when you need to revoke a specific credential later; there is no need to store the raw JWT for that purpose.
 
 - `await folkways.kick('user:42')` disconnects the identity's WebSockets. It needs service `publish` permission on `$user/user:42`. The token itself remains valid.
-- `await folkways.revoke(issued.jti)` invalidates the specific token and disconnects WebSockets using it. It needs service `publish` permission on all personal topics (`$user/>` or a broader permission).
+- `await folkways.revoke(issued.jti)` refuses the specific token and disconnects WebSockets using it. It needs service `publish` permission on all personal topics (`$user/>` or a broader permission).
 
-These operations return no value on success and do not confirm that an identity or token existed. They apply to the receiving service instance; revocations are in memory, do not survive a restart, and must not be treated as a global ban. To prevent future access, stop issuing credentials for the identity and revoke its outstanding token identifiers.
+These operations return no value on success and do not confirm that an identity or token existed.
+
+> **Both operations are local to one node.** In a deployment with several nodes:
+>
+> - A kick closes only the connections on the node that handled the request.
+> - A revocation is enforced only by that node. Other nodes still accept the token, so a client can reconnect through them.
+> - Revocations are held in that node's memory and are lost when it restarts.
+> - A kick never invalidates a token.
+>
+> Do not treat either as a ban. To cut off access, stop issuing credentials for the identity and keep token lifetimes short, so outstanding tokens expire soon.
 
 The client treats `AuthRevoked` as terminal, including after a kick; provide an explicitly authorized fresh token before reconnecting. Apart from the single credential refresh after a 401, the backend does not automatically retry kick or revoke requests. Revocation of its own credential stops authenticated operations on that SDK instance.
 

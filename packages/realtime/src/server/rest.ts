@@ -167,8 +167,10 @@ export class Rest {
   }
 
   /**
-   * Disconnect this identity's WebSocket connections on the receiving service.
-   * Requires publish on its personal topic. Does not invalidate its tokens.
+   * Disconnect this identity's WebSocket connections on the node that
+   * handles the request. Connections on other nodes are not affected.
+   * Requires publish on its personal topic. Does not invalidate its tokens:
+   * the identity can reconnect with any token it still holds.
    */
   async kick(identity: string): Promise<void> {
     if (!validIdentity(identity)) throw invalid('identity must be a non-anonymous topic level of at most 245 bytes');
@@ -177,7 +179,10 @@ export class Rest {
 
   /**
    * Revoke one JWT by its jti, not the token itself. Requires publish on all
-   * personal topics. Revocations are instance-local and do not survive restart.
+   * personal topics. The revocation applies only on the node that handles the
+   * request: that node refuses the token and closes the connections holding
+   * it, while other nodes still accept it. It is kept in that node's memory
+   * and is lost when the node restarts.
    */
   async revoke(jti: string): Promise<void> {
     if (typeof jti !== 'string' || jti.length === 0 || new TextEncoder().encode(jti).length > 256) {
