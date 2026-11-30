@@ -343,9 +343,10 @@ export class SubscriptionRegistry {
         };
         // The values as of now: later events reach the newcomer through the chain.
         const values = entry.isState ? this.currentValues(entry).filter((d) => accepts(listener.types, d.delivery)) : undefined;
-        this.run(entry, async () => {
+        const activeEntry = entry;
+        this.run(activeEntry, async () => {
           await listener.onActive(info);
-          if (values && !entry.removed && entry.listeners.has(listener)) {
+          if (values && !activeEntry.removed && activeEntry.listeners.has(listener)) {
             await listener.onSnapshot(this.freshSnapshot(values));
           }
         });
