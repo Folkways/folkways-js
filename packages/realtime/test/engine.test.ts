@@ -968,6 +968,29 @@ describe('subscribe', () => {
   });
 });
 
+/**
+ * Resolves on the first change notification of `view` after which `done`
+ * holds (or at once if it already does). Views notify synchronously and their
+ * signal expiry runs on their own timer, so this waits on the view itself
+ * instead of polling on a separate timer, which a busy event loop can run
+ * before the expiry timer and so miss the change.
+ */
+function whenView(view: { subscribe(listener: () => void): () => void }, done: () => boolean, what: string, ms = 5_000): Promise<void> {
+  if (done()) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      off();
+      reject(new Error(`timed out waiting for ${what}`));
+    }, ms);
+    const off = view.subscribe(() => {
+      if (!done()) return;
+      clearTimeout(timer);
+      off();
+      resolve();
+    });
+  });
+}
+
 describe('topic views', () => {
   async function connected(opts: Partial<RealtimeOptions> = {}) {
     const fake = new FakeStreamTransport();
@@ -1074,6 +1097,8 @@ describe('topic views', () => {
     const typing = room.values('typing');
     let typingChanges = 0;
     typing.subscribe(() => typingChanges++);
+    // Subscribed before the delivery, so the 60 ms signal cannot expire unseen.
+    const delivered = whenView(typing, () => typing.size === 1, 'signal');
     conn.reply(0n, {
       type: 'deliver',
       topicId: 9n,
@@ -1085,12 +1110,13 @@ describe('topic views', () => {
         event(9n, 0n, 0n, 'c', { delivery: DeliveryClass.Ephemeral, name: 'typing', publisher: 'carol' }),
       ],
     });
-    await until(() => typing.size === 1);
+    await delivered;
+    // Same turn as the notification: no timer, and so no expiry, can run in between.
     expect(room.values('read').get('bob')?.data).toBe('a');
     expect(room.values('location').get('bob')?.data).toBe('b');
     expect([...typing.keys()]).toEqual(['carol']);
     expect([...room.values().keys()].sort()).toEqual(['location/bob', 'read/bob', 'typing/carol']);
-    await until(() => typing.size === 0, 1_000, 'signal expiry');
+    await whenView(typing, () => typing.size === 0, 'signal expiry');
     expect(typingChanges).toBeGreaterThanOrEqual(2);
   });
   it('honors signal deadlines in live values and snapshots without renewing repeated signals', async () => {
@@ -1111,19 +1137,19 @@ describe('topic views', () => {
       [{ corr: 0n, msg: { type: 'snapshot', topicId: 9n, snapshotId: id, chunk: 0, lastChunk: true, events } }], 'RTES', sample,
     ));
     snapshot(1n, [finite, indefinite, expired], clock);
-    await new Promise((r) => setTimeout(r, 60));
-    const typing = room.values('typing'); // created after receiving the snapshot
+    // Snapshots are applied synchronously: the view is created after this one.
+    const typing = room.values('typing');
     expect([...typing.keys()].sort()).toEqual(['alice', 'bob']);
-    await until(() => !typing.has('alice'), 1_000, 'authoritative expiry');
+    await whenView(typing, () => !typing.has('alice'), 'authoritative expiry');
     expect(typing.has('bob')).toBe(true);
     // A repeated snapshot carrying the same event and an older clock sample
     // cannot resurrect the expired value.
     snapshot(2n, [finite, indefinite], clock);
-    await new Promise((r) => setTimeout(r, 20));
     expect([...typing.keys()]).toEqual(['bob']);
     const replacement = { ...finite, version: 4n, expiresAtMs: clock + 500n };
+    const replaced = whenView(typing, () => typing.has('alice'), 'replacement signal');
     conn.onPacket(encodeServerPacket([{ corr: 0n, msg: { type: 'deliver', topicId: 9n, delivery: DeliveryClass.Ephemeral, replayed: false, events: [replacement] } }], 'RTES', clock));
-    await until(() => typing.has('alice'));
+    await replaced;
     expect(typing.has('bob')).toBe(true);
   });
 });
