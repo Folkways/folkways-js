@@ -2,7 +2,7 @@ import { Code } from '../shared/codes';
 import { type Cursor, isAfter, sameCursor } from '../shared/cursor';
 import { RealtimeError } from '../shared/errors';
 import type { Logger } from '../shared/logger';
-import { signalNow } from '../shared/signal-clock';
+import { signalDeadlineFromPacket, signalNow } from '../shared/signal-clock';
 import {
   type Deliver,
   type Gap,
@@ -634,15 +634,9 @@ export class SubscriptionRegistry {
 
   private signalDeadline(event: WireEvent, delivery: DeliveryClass, receivedAt: number, clock?: SignalPacketClock): number | undefined {
     if (delivery !== DeliveryClass.Ephemeral) return undefined;
-    const expires = event.expiresAtMs;
-    if (expires === 0xffff_ffff_ffff_ffffn) return Infinity;
-    if (expires !== undefined && expires > 0n && clock && clock.serverTimeMs > 0n) {
-      // Subtract in bigint space before converting the remaining duration. Never
-      // compare a service Unix timestamp to the client's wall clock.
-      const remaining = expires - clock.serverTimeMs;
-      return receivedAt + Number(remaining);
-    }
-    return receivedAt + this.signalTtlMs;
+    // Remaining service time from the packet clock; never the client's wall clock.
+    const deadline = signalDeadlineFromPacket(event.expiresAtMs ?? 0n, clock?.serverTimeMs ?? 0n, receivedAt);
+    return deadline ?? receivedAt + this.signalTtlMs;
   }
 
   private storeValue(entry: TopicEntry, event: WireEvent, delivery: DeliveryClass, now: number, cached = false, observedAt = now, signalExpiresAt = this.signalDeadline(event, delivery, now)): void {
