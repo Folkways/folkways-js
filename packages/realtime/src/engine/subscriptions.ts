@@ -1,4 +1,5 @@
 import { Code } from '../shared/codes';
+import { compactPayload } from '../shared/compact-payload';
 import { type Cursor, isAfter, sameCursor } from '../shared/cursor';
 import { RealtimeError } from '../shared/errors';
 import type { Logger } from '../shared/logger';
@@ -20,6 +21,11 @@ import {
 import type { MessageCache } from './cache';
 import type { CursorStore } from './cursor-store';
 import { ExpiryScheduler } from './expiry-scheduler';
+
+function retainedEvent(event: WireEvent): WireEvent {
+  const payload = compactPayload(event.payload);
+  return payload === event.payload ? event : { ...event, payload };
+}
 
 /** How a subscription starts when there is no cursor to resume from. */
 export interface SubscribeSpec {
@@ -456,8 +462,9 @@ export class SubscriptionRegistry {
     let fresh = 0;
     if (d.delivery !== DeliveryClass.Unspecified && entry.allowed.length === 0) entry.deliveryClass = d.delivery;
     const now = this.now();
-    for (const event of d.events) {
-      const delivery = entry.deliveryOf(event, d.delivery);
+    for (const incoming of d.events) {
+      const delivery = entry.deliveryOf(incoming, d.delivery);
+      const event = incoming;
       // Only numbered events take part in order, dedup and resume; nodes
       // with mixed delivery support number stream events only, so kv and signal events
       // (seq 0) never look like a gap or a duplicate.
@@ -468,12 +475,13 @@ export class SubscriptionRegistry {
         entry.received = c;
       }
       fresh++;
+      const retained = retainedEvent(event);
       const receivedAt = d.signalClock?.receivedAt ?? now;
-      const deadline = this.signalDeadline(event, delivery, receivedAt, d.signalClock);
-      this.storeValue(entry, event, delivery, receivedAt, false, now, deadline);
-      if (delivery === DeliveryClass.Durable && numbered) this.opts.cache?.addMessage(entry.name, event);
+      const deadline = this.signalDeadline(retained, delivery, receivedAt, d.signalClock);
+      this.storeValue(entry, retained, delivery, receivedAt, false, now, deadline);
+      if (delivery === DeliveryClass.Durable && numbered) this.opts.cache?.addMessage(entry.name, retained);
       else if (delivery === DeliveryClass.LastValue) this.opts.cache?.setValues(entry.name, entry.kvList());
-      const delivered: DeliveredEvent = { topic: entry.name, event, delivery, replayed, fromSnapshot: false };
+      const delivered: DeliveredEvent = { topic: entry.name, event: retained, delivery, replayed, fromSnapshot: false };
       const gen = entry.positionGen;
       this.run(entry, async () => {
         this.opts.observe?.(delivered);
@@ -512,7 +520,8 @@ export class SubscriptionRegistry {
     let top: Cursor | undefined = s.fence;
     const delivered: DeliveredEvent[] = [];
     for (const { events, receivedAt, signalClock } of chunks) {
-      for (const event of events) {
+      for (const incoming of events) {
+        const event = retainedEvent(incoming);
         const delivery = entry.deliveryOf(event);
         const signalExpiresAt = this.signalDeadline(event, delivery, receivedAt, signalClock);
         this.storeValue(entry, event, delivery, receivedAt, false, now, signalExpiresAt);

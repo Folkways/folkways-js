@@ -747,6 +747,20 @@ describe('subscribe', () => {
     expect(sub.cursor).toBeUndefined();
   });
 
+  it('does not pin a large delivery packet through a small retained message', async () => {
+    const { c, conn } = await connected();
+    const messages: Message[] = [];
+    const sub = c.topic('chat/lobby').subscribe((m) => { messages.push(m); });
+    const s = await conn.next('subscribe');
+    conn.reply(s.corr, { type: 'subAck', topicId: 7n, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [] });
+    await sub.ready;
+    conn.reply(0n, { type: 'deliver', topicId: 7n, delivery: DeliveryClass.Durable, replayed: false,
+      events: [event(7n, EPOCH, 1n, 'small'), event(7n, EPOCH, 2n, 'x'.repeat(16384))] });
+    await until(() => messages.length === 2);
+    expect(messages[0]!.data).toBe('small');
+    expect(messages[0]!.payload.buffer.byteLength).toBe(5);
+  });
+
   it('resubscribes after a reconnect from the last cursor', async () => {
     const { fake, c, conn } = await connected();
     const got: Message[] = [];
