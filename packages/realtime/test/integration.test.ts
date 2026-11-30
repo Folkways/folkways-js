@@ -42,15 +42,50 @@ afterEach(async () => {
 /** A unique topic suffix per test, so tests never see each other's events. */
 const uniq = () => `t${Date.now().toString(36)}${(run++).toString(36)}`;
 
-/** WebSocket transport that remembers its connections, so a test can cut them. */
+/**
+ * WebSocket transport that remembers its connections, so a test can cut them,
+ * and can hold new connections back, so a test decides exactly when the
+ * client is offline instead of racing its reconnect.
+ */
 class KillableWs implements StreamTransport {
   readonly kind = 'websocket' as const;
   readonly inner = new WebSocketTransport();
   conns: StreamConnection[] = [];
+  private gate?: { open: Promise<void>; attempted: () => void };
   available() {
     return this.inner.available();
   }
+  /**
+   * Holds every new connection until `release()`. `attempted` resolves once
+   * the client tries to connect while held, i.e. it has noticed it is offline.
+   */
+  hold(): { attempted: Promise<void>; release: () => void } {
+    let release!: () => void;
+    let attempted!: () => void;
+    const open = new Promise<void>((r) => (release = r));
+    const reached = new Promise<void>((r) => (attempted = r));
+    this.gate = { open, attempted };
+    return {
+      attempted: reached,
+      release: () => {
+        this.gate = undefined;
+        release();
+      },
+    };
+  }
+  /** Drops the current connection, as a network failure would. */
+  drop() {
+    this.conns[this.conns.length - 1]!.close(4000, 'test drop');
+  }
   async connect(url: string, signal?: AbortSignal) {
+    const gate = this.gate;
+    if (gate) {
+      gate.attempted();
+      await new Promise<void>((resolve, reject) => {
+        void gate.open.then(resolve);
+        signal?.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+      });
+    }
     const c = await this.inner.connect(url, signal);
     this.conns.push(c);
     return c;
@@ -492,11 +527,16 @@ live('resume after a dropped connection', () => {
     await bob.topic(topic).publish('message', 'before');
     await until(() => got.length === 1, 8_000, 'first event');
 
-    ws.conns[ws.conns.length - 1]!.close(4000, 'test drop');
-    await until(() => alice.connection.state !== 'connected', 2_000, 'disconnect');
+    // Alice stays offline until both messages are stored, so they can only
+    // reach her by replay from her cursor.
+    const offline = ws.hold();
+    ws.drop();
+    await offline.attempted;
+    expect(alice.connection.state).not.toBe('connected');
     await bob.topic(topic).publish('message', 'while-away-1');
     await bob.topic(topic).publish('message', 'while-away-2');
-    await until(() => alice.connection.state === 'connected', 8_000, 'reconnect');
+    offline.release();
+    await alice.connection.whenConnected();
     await bob.topic(topic).publish('message', 'after');
     await until(() => got.length === 4, 8_000, 'all events');
     expect(got.map((m) => m.data)).toEqual(['before', 'while-away-1', 'while-away-2', 'after']);
@@ -512,12 +552,23 @@ live('resume after a dropped connection', () => {
     const alice = await open('alice');
     const got: string[] = [];
     await alice.topic<{ message: string }>(topic).subscribe((m) => void got.push(m.data)).ready;
-    ws.conns[ws.conns.length - 1]!.close(4000, 'test drop');
+    // Publish while Bob is certainly offline, so the event has to be queued.
+    const offline = ws.hold();
+    ws.drop();
+    await offline.attempted;
+    let settled = false;
     const p = bob.topic(topic).publish('message', 'queued');
+    void p.finally(() => (settled = true)).catch(() => {});
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    offline.release();
     await expect(p).resolves.toMatchObject({ duplicate: false });
-    await until(() => got.length === 1, 8_000, 'queued publish delivered');
-    await new Promise((r) => setTimeout(r, 200));
-    expect(got).toEqual(['queued']);
+    // Events from one publisher arrive in order: once the marker is here,
+    // any second copy of the queued event would already have arrived too.
+    await bob.topic(topic).publish('message', 'marker');
+    await until(() => got.includes('marker'), 8_000, 'marker delivered');
+    expect(got).toEqual(['queued', 'marker']);
+    expect(ws.conns).toHaveLength(2);
   });
 });
 
