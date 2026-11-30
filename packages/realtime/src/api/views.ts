@@ -175,6 +175,7 @@ export class TopicViews {
       cursor: receipt.cursor,
       serverTime: receipt.serverTime,
       error: undefined,
+      retry: undefined,
     }));
   }
 

@@ -1017,6 +1017,7 @@ describe('topic views', () => {
     conn.reply(f.corr, ack(1n, 5n));
     await p;
     expect(room.messages.getSnapshot()).toMatchObject([{ status: 'sent', pending: false, id: `${EPOCH}:1`, uid: '00000000000000000000000000000005' }]);
+    expect(room.messages.getSnapshot()[0]!.retry).toBeUndefined();
     conn.reply(0n, {
       type: 'deliver',
       topicId: 9n,
@@ -1079,6 +1080,7 @@ describe('topic views', () => {
     conn.reply(f2.corr, ack(3n));
     await again;
     expect(room.messages.getSnapshot()[0]!.status).toBe('sent');
+    expect(room.messages.getSnapshot()[0]!.retry).toBeUndefined();
   });
 
   it('keeps signal views current while an application handler is blocked', async () => {
