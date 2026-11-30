@@ -75,10 +75,20 @@ describe('backend direct message rooms', () => {
     }
     const cyclic: Record<string, unknown> = {};
     cyclic.self = cyclic;
-    for (const data of [1n, NaN, { missing: undefined }, cyclic]) {
+    for (const data of [1n, NaN, Infinity, cyclic, [1, undefined], { list: [undefined] }, { fn: () => 1 }, { sym: Symbol('x') }, { big: 2n }, { nested: { n: NaN } }]) {
       await expect(api.dm.open(members, { data: data as never })).rejects.toMatchObject({ code: Code.InvalidArgument, local: true });
     }
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('leaves out object properties set to undefined, as JSON serialization does', async () => {
+    const fetch: FetchLike = vi.fn(async (_url, init) => {
+      expect(JSON.parse(decoder.decode(init.body))).toEqual({ members, data: { category: 'support', nested: { kept: 1 } } });
+      return response(200, opened());
+    });
+    const api = new Rest({ ...options, fetch });
+    await api.dm.open(members, { data: { subject: undefined, category: 'support', nested: { dropped: undefined, kept: 1 } } });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('accepts fifty distinct identities after removing duplicates', async () => {

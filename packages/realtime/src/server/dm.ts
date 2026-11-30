@@ -4,8 +4,8 @@ import { topicError } from '../shared/topic';
 import { validIdentity } from './identity';
 import { jsonObject } from './json';
 
-/** JSON data carried by each invitation. */
-export type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };
+/** JSON data carried by each invitation. Object properties set to `undefined` are left out. */
+export type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue | undefined };
 
 export interface DmOpenOptions {
   /** Topic prefix; defaults to dm. The complete room must match a topic rule. */
@@ -58,12 +58,15 @@ export function createDmApi(call: (path: string, body: object) => Promise<unknow
       if (typeof prefix !== 'string' || /[^A-Za-z0-9._~:@=+/-]/.test(prefix) || topicError(prefix + '/' + '0'.repeat(24))) {
         throw new RealtimeError(Code.InvalidTopic, { message: 'prefix must fit a valid room topic', local: true });
       }
-      // Snapshot data before any asynchronous signing or fetch, and reject values
-      // JSON cannot represent instead of silently changing invitation content.
+      // Snapshot data before any asynchronous signing or fetch. An object
+      // property set to undefined is left out, as JSON.stringify does; every
+      // other value JSON cannot represent is rejected instead of silently
+      // changing the invitation (an undefined array element would become null).
       let data: JsonValue | undefined;
       if (options.data !== undefined) {
         try {
-          data = JSON.parse(JSON.stringify(options.data, (_key, v) => {
+          data = JSON.parse(JSON.stringify(options.data, function (this: unknown, _key: string, v: unknown) {
+            if (v === undefined && this !== null && typeof this === 'object' && !Array.isArray(this)) return undefined;
             if (v === undefined || typeof v === 'function' || typeof v === 'symbol' || typeof v === 'bigint' || (typeof v === 'number' && !Number.isFinite(v))) throw new Error('not JSON');
             return v;
           })) as JsonValue;
