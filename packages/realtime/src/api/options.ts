@@ -101,7 +101,7 @@ export interface RealtimeOptions {
    * `{ messagesPerTopic: 100, maxBytes: 5 MB }`; `false` turns it off.
    */
   cache?: { messagesPerTopic?: number; maxBytes?: number } | false;
-  /** Finite local signal lifetime in ms, not the service-side TTL. Default 5 000; 0 disables retained signal state. */
+  /** Fallback signal lifetime in ms when server expiry metadata is absent. Default 5 000; 0 disables legacy retained signal state. */
   signalTtlMs?: number;
   /** HTTP long-poll tuning. */
   longPoll?: Partial<{ waitMs: number; maxEvents: number; emptyStateRecheckMs: number }>;
