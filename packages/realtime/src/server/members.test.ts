@@ -131,6 +131,20 @@ describe('backend topic membership', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it('does not reuse a replacement credential the service also refused', async () => {
+    const tokens: string[] = [];
+    const fetch: FetchLike = vi.fn(async (_url, init) => {
+      tokens.push(init.headers.Authorization!);
+      return tokens.length <= 2 ? response(401, { code: Code.AuthExpired, message: 'expired' }) : response(204);
+    });
+    const api = new Rest({ ...options, fetch });
+    await expect(api.members.clear(topic)).rejects.toMatchObject({ code: Code.AuthExpired });
+    await expect(api.members.clear(topic)).resolves.toBeUndefined();
+    // Three distinct credentials: the original, the refused replacement, and a fresh one.
+    expect(tokens).toHaveLength(3);
+    expect(new Set(tokens).size).toBe(3);
+  });
+
   it('does not retry forbidden, rate-limited or failed service responses', async () => {
     for (const [status, code] of [[403, Code.Forbidden], [429, Code.RateLimited], [500, Code.Internal], [503, Code.Unavailable]] as const) {
       const fetch = vi.fn(async () => response(status, { code, message: 'no' }));

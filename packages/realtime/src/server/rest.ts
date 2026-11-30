@@ -235,6 +235,8 @@ export class Rest {
       reply = await this.withTimeout((signal) => this.http.request(this.base, '/v1/publish', token, packet, signal));
       frames = reply.packets.flatMap((p) => decodeServerPacket(p));
       this.checkRevocation(frames);
+      // The replacement was refused too: do not start the next call with it.
+      if (reply.status === 401) this.forgetOwn(token);
     }
     for (const { msg } of frames) {
       if (msg.type === 'pubAck') return toReceipt(topic, delivery, msg);
@@ -257,7 +259,6 @@ export class Rest {
       return await this.jsonOnce(path, body, status, topic, token);
     } catch (err) {
       if (!(err instanceof RealtimeError) || err.code === Code.AuthRevoked || httpStatusOf(err) !== 401) throw err;
-      this.forgetOwn(token);
     }
     return this.jsonOnce(path, body, status, topic, await this.ownToken());
   }
@@ -269,6 +270,9 @@ export class Rest {
       if (err instanceof RealtimeError && err.code === Code.AuthRevoked) {
         this.revoked = err;
         this.own = undefined;
+      } else if (httpStatusOf(err) === 401) {
+        // Any refused credential, the replacement included, is never reused.
+        this.forgetOwn(token);
       }
       throw err;
     }

@@ -266,6 +266,21 @@ describe('Folkways.Rest', () => {
     expect(new Set(node.calls.map((c) => c.auth)).size).toBe(2);
   });
 
+  it('does not reuse a replacement token the node also refused', async () => {
+    const node = fakeNode((frame) => ({ type: 'pubAck', topicId: 1n, level: AckMode.Accepted, cursor: { epoch: EPOCH, seq: frame.corr }, duplicate: false, serverTsMs: 1 }));
+    const refused = fakeNode(() => ({ type: 'close', code: Code.AuthExpired, reason: 'expired', retryAfterMs: 0 }), 401);
+    const auths: string[] = [];
+    const fetch = vi.fn(async (url: string, init: { headers: Record<string, string>; body: Uint8Array }) => {
+      auths.push(init.headers.Authorization!);
+      return auths.length <= 2 ? refused.fetch(url, init) : node.fetch(url, init);
+    });
+    const api = rest({ fetch, capabilities: [{ topics: 'chat/>', ops: ['publish'] }] });
+    await expect(api.publish('chat/1', 'm', 'x')).rejects.toMatchObject({ code: Code.AuthExpired });
+    await expect(api.publish('chat/1', 'm', 'y')).resolves.toMatchObject({ duplicate: false });
+    expect(auths).toHaveLength(3);
+    expect(new Set(auths).size).toBe(3);
+  });
+
   it('does not replace a revoked service token or retry the publish', async () => {
     const node = fakeNode(() => ({ type: 'close', code: Code.AuthRevoked, reason: 'revoked', retryAfterMs: 0 }), 401);
     const service = rest({ fetch: node.fetch });
