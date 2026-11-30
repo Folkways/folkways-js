@@ -11,7 +11,7 @@ import type { Subscription } from './subscription';
 import { Topic } from './topic';
 import { TopicSet } from './topic-set';
 import { ViewRegistry } from './views';
-import type { CloseOptions, ConnectOptions, Connection, Delivery, EventFilter, EventMap, LiveView, Message, Session, TokenSource } from './types';
+import type { CloseOptions, ConnectOptions, Connection, Delivery, EventFilter, EventMap, LiveView, Message, ResourceDiagnostics, Session, TokenSource } from './types';
 
 /** Welcome feature announcing personal `$user/{identity}` topics. */
 export const USER_TOPICS_FEATURE = 'user-topics';
@@ -106,6 +106,23 @@ export class Realtime {
   /** Who this client is, once connected; null before. Kept up to date across token refreshes. */
   get session(): Session | null {
     return this.sessionLive.getSnapshot();
+  }
+
+  /** Local, payload-free resource counts. No network request is made. */
+  diagnostics(): ResourceDiagnostics {
+    const entries = this.engine.registry.entries();
+    let subscriptions = 0, kvValues = 0, signalValues = 0;
+    for (const entry of entries) {
+      subscriptions += entry.listeners.size;
+      for (const values of entry.kv.values()) kvValues += values.size;
+      for (const values of entry.signals.values()) signalValues += values.size;
+    }
+    return {
+      activeTopics: entries.length, subscriptions, kvValues, signalValues,
+      pendingPublishes: this.engine.publishes.size,
+      pendingPublishBytes: this.engine.publishes.bytes,
+      ...this.views.counts(),
+    };
   }
 
   /** `Date.now()` corrected by the clock offset measured to the node. */

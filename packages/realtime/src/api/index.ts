@@ -26,6 +26,7 @@ export type {
   Permission,
   PublishOptions,
   PublishReceipt,
+  ResourceDiagnostics,
   Segment,
   SetReady,
   SetSubscribeOptions,

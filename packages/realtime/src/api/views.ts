@@ -71,6 +71,13 @@ export class TopicViews {
   get hasMessages(): boolean { return this.messageRefs > 0; }
   get generation(): number { return this.messageGeneration; }
   get empty(): boolean { return !this.hasMessages && this.valueViews.size === 0; }
+  get leaseCount(): number { return this.leases.size; }
+  get messageCount(): number { return this.list.length; }
+  get valueCount(): number {
+    let count = 0;
+    for (const slot of this.valueViews.values()) count += slot.live.getSnapshot().size;
+    return count;
+  }
 
   private lease<T>(live: Live<T>, empty: T, release: () => void): ViewLease<T> {
     let disposed = false;
@@ -269,6 +276,16 @@ export class ViewRegistry {
 
   get(name: string): TopicViews | undefined { return this.states.get(name); }
   get size(): number { return this.states.size; }
+
+  counts(): { viewTopics: number; viewLeases: number; viewMessages: number; viewValues: number } {
+    let viewLeases = 0, viewMessages = 0, viewValues = 0;
+    for (const state of this.states.values()) {
+      viewLeases += state.leaseCount;
+      viewMessages += state.messageCount;
+      viewValues += state.valueCount;
+    }
+    return { viewTopics: this.size, viewLeases, viewMessages, viewValues };
+  }
 
   private acquire(name: string): TopicViews {
     if (this.closed) throw new Error('client closed');
