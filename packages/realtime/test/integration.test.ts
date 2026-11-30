@@ -140,6 +140,7 @@ for (const transport of ['websocket', 'http'] as const) {
       await bob.topic(topic).publish('location', { lat: 1 }, { delivery: 'kv', key: 'driver-1' });
       const alice = await open('alice', opts);
       const snapshots: Message[][] = [];
+      alice.topic(topic).values('location').open();
       const sub = alice.topic(topic).subscribe();
       sub.on('snapshot', (s) => snapshots.push(s));
       await sub.ready;
@@ -168,6 +169,11 @@ for (const transport of ['websocket', 'http'] as const) {
       const aRoom = definition.open(alice, { room: roomId });
       const bRoom = definition.open(bob, { room: roomId });
       const presence = alice.topic(`$presence/${topic}`);
+      aRoom.messages.open();
+      bRoom.messages.open();
+      aRoom.values('read').open();
+      aRoom.values('typing').open();
+      presence.values().open();
       await aRoom.subscribe({ from: { last: 50 } }).ready;
       await bRoom.subscribe().ready;
       await presence.subscribe({ from: 'oldest' }).ready;
@@ -186,6 +192,9 @@ for (const transport of ['websocket', 'http'] as const) {
       await bob.close();
       const reopened = await open(bobId, { ...opts, token: () => mintToken(bobId, { cap }) });
       const replay = definition.open(reopened, { room: roomId });
+      replay.messages.open();
+      replay.values('read').open();
+      replay.values('typing').open();
       await replay.subscribe({ from: 'oldest' }).ready;
       await until(() => replay.messages.getSnapshot().some(m => m.uid === receipt.uid) && replay.values('read').has(bobId), 8_000, 'reopened room history and state');
       expect(replay.values('typing').has(bobId)).toBe(false);
@@ -248,6 +257,8 @@ for (const transport of ['websocket', 'http'] as const) {
       const topic = `rooms/${uniq()}`;
       const alice = await open('alice', opts);
       const room = alice.topic(topic);
+      room.values('typing').open();
+      room.values('read').open();
       const all: Message[] = [];
       const sub = room.subscribe((m) => void all.push(m));
       await sub.ready;
@@ -296,6 +307,9 @@ for (const transport of ['websocket', 'http'] as const) {
       await pub.publish('typing', 'already typing', { delivery: 'signal', ttlMs: 30_000 });
       const alice = await open('alice', opts);
       const room = alice.topic(topic);
+      room.messages.open();
+      room.values('typing').open();
+      room.values('read').open();
       const seen: string[] = [];
       await room.subscribe((m) => { if (m.delivery === 'stream') seen.push(m.id); }, { types: [initial] }).ready;
       const first = await pub.publish('message', 'first');
@@ -338,6 +352,7 @@ for (const transport of ['websocket', 'http'] as const) {
       const alice = await open('alice', { ...opts, signalTtlMs: 50 });
       const bob = await open('bob', opts);
       const room = alice.topic(topic);
+      room.values('read').open();
       const publisher = bob.topic(topic);
       const messages: Message[] = [];
       const sub = room.subscribe((m) => { if (m.delivery === 'stream') messages.push(m); });
@@ -348,6 +363,7 @@ for (const transport of ['websocket', 'http'] as const) {
       await until(() => room.values('read').get('bob')?.data === 'first', 8_000, 'read state');
       await expect(publisher.publish('typing', 'on', { delivery: 'signal', ttlMs: 6_000 })).resolves.toBeUndefined();
       const typing = room.values('typing');
+      typing.open();
       await until(() => typing.has('bob'), 8_000, 'signal visible');
       await new Promise((r) => setTimeout(r, 150));
       expect(typing.has('bob')).toBe(true); // exceeds the legacy 50 ms fallback
@@ -501,6 +517,7 @@ live('ephemeral signals', () => {
   it('delivers signals and keeps the latest per sender', async () => {
     const topic = `typing/${uniq()}`;
     const alice = await open('alice');
+    alice.topic(topic).values('typing').open();
     const sub = alice.topic(topic).subscribe();
     await sub.ready;
     expect(sub.deliveries).toEqual(['signal']);

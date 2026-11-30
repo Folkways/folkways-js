@@ -73,7 +73,17 @@ if (receipt.uid) {
 void room.publish('typing', { on: true }, { delivery: 'signal', ttlMs: 3_000 });
 ```
 
-`room.messages` exposes the stream message view; `room.values('read')` and `room.values('typing')` expose current state.
+Topic handles are lightweight addresses. Publishing and callback subscriptions are headless by default: they do not retain message history. Open a view lease before receiving or publishing if you need reactive history or current values. Dispose it when you no longer need it. UI bindings using `view.subscribe` acquire a lease automatically and release it on unsubscribe.
+
+```ts
+const messages = room.messages.open();
+const typing = room.values('typing').open();
+// Read messages.getSnapshot() and typing.getSnapshot() while the leases are active.
+messages.dispose();
+typing.dispose();
+```
+
+Views of the same topic share active state. A passive view address does not retain history; opening a message view does not replay historical events by itself.
 In mixed-type topics, only stream events receive stream sequence numbers. Single-type KV and signal topics can also carry sequence positions. Use the event's `uid` for lasting references such as read receipts, rather than its cursor or display `id`. Signal events have no UID; their unnumbered IDs are best-effort display keys, not durable identifiers.
 
 Event names must contain 1–64 UTF-8 bytes. `defineTopic().rule()` exports a JSON-ready rule with event-local `delivery`, `key_is_publisher` and `ttl_ms` options and `strict_events: true`. Paste the result into the dashboard's topic-rule editor; there are no separate event-option maps.

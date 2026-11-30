@@ -3,7 +3,7 @@ import type { RealtimeError } from '../shared/errors';
 import { signalNow } from '../shared/signal-clock';
 import { Live } from './live';
 import { toMessage } from './message';
-import type { LiveView, Message, TopicMessage, TopicView, ViewLease } from './types';
+import type { Message, TopicMessage, TopicView, ViewLease } from './types';
 
 /** Stream events kept in `topic.messages`, oldest dropped first. */
 export const MESSAGE_WINDOW = 100;
@@ -55,7 +55,7 @@ export class TopicViews {
   private list: Entry[] = [];
   private messageRefs = 0;
   private messageGeneration = 0;
-  private readonly valueViews = new Map<string, ValueSlot>();
+  private readonly valueViews = new Map<string | undefined, ValueSlot>();
   private readonly leases = new Set<LeaseDisposer>();
 
   constructor(
@@ -109,11 +109,11 @@ export class TopicViews {
   }
 
   values(event?: string): ReadonlyMap<string, Message> {
-    return this.valueViews.get(event ?? '\\0all')?.live.getSnapshot() ?? EMPTY_VALUES;
+    return this.valueViews.get(event)?.live.getSnapshot() ?? EMPTY_VALUES;
   }
 
   openValues(event?: string): ViewLease<ReadonlyMap<string, Message>> {
-    const key = event ?? '\\0all';
+    const key = event;
     let slot = this.valueViews.get(key);
     if (!slot) {
       slot = { live: new Live(this.readValues(event), this.onError), refs: 0, event };
