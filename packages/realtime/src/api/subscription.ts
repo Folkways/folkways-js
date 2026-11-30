@@ -12,6 +12,7 @@ import { Emitter } from '../shared/emitter';
 import { Code } from '../shared/codes';
 import { RealtimeError } from '../shared/errors';
 import { deliveryName, gapReasonName, toMessage } from './message';
+import { AsyncInbox } from './inbox';
 import type { Delivery, GapEvent, Message, MessageHandler, SubscriptionStatus } from './types';
 
 export type SubscriptionEvents<M> = {
@@ -51,6 +52,8 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   private resolveReady!: () => void;
   private rejectReady!: (e: RealtimeError) => void;
   private readonly entry: TopicEntry;
+  private readonly consumers = new Set<(message: M) => Promise<void>>();
+  private readonly inboxes = new Set<AsyncInbox<M>>();
 
   constructor(
     readonly topic: string,
@@ -90,41 +93,33 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   async unsubscribe(): Promise<void> {
     if (this.isTerminal()) return;
     this.engine.unsubscribe(this.entry, this);
+    this.closeInboxes();
     this.setStatus('closed');
     this.rejectReady(new RealtimeError(Code.Aborted, { topic: this.topic, message: 'subscription closed before ready', local: true }));
     this.removeAllListeners();
   }
 
-  /** `for await (const msg of sub)` — ends when the subscription does. */
+  /** Iteration participates in backpressure; the cursor advances on the next pull. */
   async *[Symbol.asyncIterator](): AsyncIterator<M> {
-    const queue: M[] = [];
-    let wake: (() => void) | undefined;
-    let done = this.isTerminal();
-    const offs = [
-      this.on('message', (m) => {
-        queue.push(m);
-        wake?.();
-      }),
-      this.on('status', (s) => {
-        if (s === 'failed' || s === 'ended' || s === 'closed') {
-          done = true;
-          wake?.();
-        }
-      }),
-    ];
-    try {
-      while (true) {
-        if (queue.length > 0) {
-          yield queue.shift()!;
-          continue;
-        }
-        if (done) return;
-        await new Promise<void>((r) => (wake = r));
-        wake = undefined;
-      }
-    } finally {
-      for (const off of offs) off();
-    }
+    if (this.isTerminal()) return;
+    const inbox = new AsyncInbox<M>();
+    this.inboxes.add(inbox);
+    const off = this.consume((m) => inbox.offer(m));
+    try { yield* inbox.iterate(); }
+    finally { off(); this.inboxes.delete(inbox); inbox.close(); }
+  }
+
+  /** @internal A pull consumer participates in delivery completion. */
+  consume(fn: (message: M) => Promise<void>): () => void {
+    if (this.isTerminal()) return () => {};
+    this.consumers.add(fn);
+    return () => { this.consumers.delete(fn); };
+  }
+
+  private closeInboxes(error?: Error): void {
+    for (const inbox of this.inboxes) inbox.close(error);
+    this.inboxes.clear();
+    this.consumers.clear();
   }
 
   // ------------------------------------------------- TopicListener (layer 2)
@@ -143,6 +138,8 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     if (this.isTerminal() || !this.wants(d)) return;
     const m = toMessage(d) as M;
     await this.deliver(m);
+    if (this.isTerminal()) return;
+    if (this.consumers.size) await Promise.all([...this.consumers].map((consume) => consume(m)));
     if (this.isTerminal()) return;
     if (m.cursor) this.cursorValue = m.cursor;
     this.emit('message', m);
@@ -180,6 +177,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   /** @internal */
   onFailed(err: RealtimeError): void {
     if (this.isTerminal()) return;
+    this.closeInboxes(err);
     this.setStatus('failed');
     this.rejectReady(err);
     if (this.listenerCount('error') > 0) this.emit('error', err);
@@ -190,6 +188,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   /** @internal */
   onEnded(err: RealtimeError): void {
     if (this.isTerminal()) return;
+    this.closeInboxes(err);
     this.setStatus('ended');
     this.rejectReady(err);
     this.emit('ended', err);

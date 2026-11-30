@@ -2,6 +2,7 @@ import type { Engine } from '../engine';
 import { Code } from '../shared/codes';
 import { Emitter } from '../shared/emitter';
 import { RealtimeError } from '../shared/errors';
+import { AsyncInbox } from './inbox';
 import type { Subscription } from './subscription';
 import type { Topic } from './topic';
 import type {
@@ -43,7 +44,7 @@ export class SetSubscription<M = unknown> extends Emitter<SetSubscriptionEvents<
   readonly ready: Promise<SetReady>;
   private readonly subs = new Map<string, Subscription>();
   private closed = false;
-  private onClosed?: () => void;
+  private readonly inboxes = new Set<AsyncInbox<M>>();
 
   /** @internal */
   constructor(
@@ -76,32 +77,22 @@ export class SetSubscription<M = unknown> extends Emitter<SetSubscriptionEvents<
     this.set.detach(this);
     await Promise.all([...this.subs.values()].map((s) => s.unsubscribe()));
     this.subs.clear();
-    this.onClosed?.();
+    this.closeInboxes();
     this.removeAllListeners();
   }
 
-  /** `for await (const msg of sub)` — ends on `unsubscribe()`. */
+  /** Pull consumers share the inbound backpressure of their child subscriptions. */
   async *[Symbol.asyncIterator](): AsyncIterator<M> {
-    const queue: M[] = [];
-    let wake: (() => void) | undefined;
-    const off = this.on('message', (m) => {
-      queue.push(m);
-      wake?.();
-    });
-    this.onClosed = () => wake?.();
-    try {
-      while (true) {
-        if (queue.length > 0) {
-          yield queue.shift()!;
-          continue;
-        }
-        if (this.closed) return;
-        await new Promise<void>((r) => (wake = r));
-        wake = undefined;
-      }
-    } finally {
-      off();
-    }
+    if (this.closed) return;
+    const inbox = new AsyncInbox<M>();
+    this.inboxes.add(inbox);
+    try { yield* inbox.iterate(); }
+    finally { this.inboxes.delete(inbox); inbox.close(); }
+  }
+
+  private closeInboxes(error?: Error): void {
+    for (const inbox of this.inboxes) inbox.close(error);
+    this.inboxes.clear();
   }
 
   /** @internal A topic joined the set. */
@@ -121,10 +112,16 @@ export class SetSubscription<M = unknown> extends Emitter<SetSubscriptionEvents<
       events: this.opts.events,
     });
     this.subs.set(name, sub as unknown as Subscription);
+    sub.consume(async (m) => {
+      if (this.inboxes.size) await Promise.all([...this.inboxes].map((inbox) => inbox.offer(m as M)));
+    });
     sub.on('message', (m) => this.emit('message', m as M));
     sub.on('gap', (g) => this.emit('gap', g));
-    sub.on('error', (e) => this.report(e));
-    sub.on('ended', (e) => this.emit('ended', e));
+    sub.on('error', (e) => {
+      if (sub.status === 'failed') this.closeInboxes(e);
+      this.report(e);
+    });
+    sub.on('ended', (e) => { this.closeInboxes(e); this.emit('ended', e); });
     return sub.ready.then(
       () => undefined,
       (err: RealtimeError) => err,
