@@ -6,7 +6,7 @@ import { KEYS, type ScopedStore, type StoreCipher } from './store';
 export interface CacheLimits {
   /** Stream events kept per topic. */
   readonly messagesPerTopic: number;
-  /** Bytes of cached stream events across all topics; oldest dropped first. */
+  /** Estimated retained bytes of cached stream and KV events across all topics. */
   readonly maxBytes: number;
 }
 
@@ -61,10 +61,25 @@ export function decodeEvent(o: Json): WireEvent {
 export class MessageCache {
   private readonly messages = new Map<string, WireEvent[]>();
   private readonly sizes = new Map<string, number>();
+  private readonly valueSizes = new Map<string, number>();
+  private readonly topics = new Map<string, true>();
   private total = 0;
   private readonly dirty = new Map<string, Set<'m' | 'v'>>();
   private readonly values = new Map<string, CachedTopic['values']>();
   private flushTimer?: ReturnType<typeof setTimeout>;
+  private flushing = false;
+  private generation = 0;
+
+  get size(): number { return this.topics.size; }
+  get bytes(): number { return this.total; }
+
+  reset(): void {
+    this.generation++;
+    clearTimeout(this.flushTimer);
+    this.flushTimer = undefined;
+    this.messages.clear(); this.values.clear(); this.sizes.clear(); this.valueSizes.clear();
+    this.topics.clear(); this.dirty.clear(); this.total = 0;
+  }
 
   constructor(
     private readonly store: ScopedStore,
@@ -82,12 +97,18 @@ export class MessageCache {
     const empty: CachedTopic = { messages: [], values: [] };
     if (!this.enabled) return empty;
     try {
-      const [m, v] = await Promise.all([this.read(KEYS.messages, topic), this.read(KEYS.values, topic)]);
-      const messages = ((m as Json[] | undefined) ?? []).map(decodeEvent);
+      const gen = this.generation;
+      const prefix = await this.store.scope();
+      if (gen !== this.generation) return empty;
+      const [m, v] = await Promise.all([this.read(prefix, KEYS.messages, topic), this.read(prefix, KEYS.values, topic)]);
+      if (gen !== this.generation || prefix !== this.store.prefix) return empty;
+      const messages = ((m as Json[] | undefined) ?? []).slice(-this.limits.messagesPerTopic).map(decodeEvent);
       const values = ((v as { e: Json; d: DeliveryClass }[] | undefined) ?? []).map((x) => ({ event: decodeEvent(x.e), delivery: x.d }));
+      this.touch(topic);
       if (!this.messages.has(topic)) this.setMessages(topic, messages);
-      if (!this.values.has(topic)) this.values.set(topic, values);
-      return { messages, values };
+      if (!this.values.has(topic)) this.replaceValues(topic, values);
+      this.evict();
+      return { messages: this.messages.get(topic) ?? [], values: this.values.get(topic) ?? [] };
     } catch (err) {
       this.log.warn('cache read failed', { topic, err });
       return empty;
@@ -98,51 +119,79 @@ export class MessageCache {
   addMessage(topic: string, e: WireEvent): void {
     if (!this.enabled) return;
     const list = [...(this.messages.get(topic) ?? []), e].slice(-this.limits.messagesPerTopic);
+    this.touch(topic);
     this.setMessages(topic, list);
     this.evict();
-    this.markDirty(topic, 'm');
+    if (this.topics.has(topic)) this.markDirty(topic, 'm');
   }
 
   /** The kv values of a topic changed. */
   setValues(topic: string, values: CachedTopic['values']): void {
     if (!this.enabled) return;
-    this.values.set(topic, values);
-    this.markDirty(topic, 'v');
+    this.touch(topic);
+    this.replaceValues(topic, values);
+    this.evict();
+    if (this.topics.has(topic)) this.markDirty(topic, 'v');
   }
 
-  /** Writes everything pending now (tests; before close). */
+  /** Writes pending cache work serially; never lets overlapping flushes accumulate. */
   async flush(): Promise<void> {
     clearTimeout(this.flushTimer);
     this.flushTimer = undefined;
-    const work = [...this.dirty];
-    this.dirty.clear();
-    for (const [topic, kinds] of work) {
-      try {
-        if (kinds.has('m')) await this.write(KEYS.messages, topic, (this.messages.get(topic) ?? []).map(encodeEvent));
-        if (kinds.has('v')) await this.write(KEYS.values, topic, (this.values.get(topic) ?? []).map((x) => ({ e: encodeEvent(x.event), d: x.delivery })));
-      } catch (err) {
-        // Quota or a broken store: the cache is an optimisation, delivery goes on.
-        this.log.warn('cache write failed', { topic, err });
+    if (this.flushing || this.dirty.size === 0) return;
+    this.flushing = true;
+    const gen = this.generation;
+    try {
+      const prefix = await this.store.scope();
+      if (gen !== this.generation) return;
+      const work = [...this.dirty];
+      this.dirty.clear();
+      for (const [topic, kinds] of work) {
+        if (gen !== this.generation || prefix !== this.store.prefix) break;
+        if (!this.topics.has(topic)) continue;
+        try {
+          if (kinds.has('m')) await this.write(prefix, gen, KEYS.messages, topic, (this.messages.get(topic) ?? []).map(encodeEvent));
+          if (gen !== this.generation || prefix !== this.store.prefix) break;
+          if (kinds.has('v')) await this.write(prefix, gen, KEYS.values, topic, (this.values.get(topic) ?? []).map((x) => ({ e: encodeEvent(x.event), d: x.delivery })));
+        } catch (err) { this.log.warn('cache write failed', { topic, err }); }
       }
+    } finally {
+      this.flushing = false;
+      if (this.dirty.size) this.flushTimer ??= setTimeout(() => void this.flush(), 50);
     }
   }
 
+  private eventBytes(e: WireEvent): number {
+    return e.payload.buffer.byteLength + 128 + 2 * ((e.name?.length ?? 0) + (e.key?.length ?? 0) + e.publisher.length);
+  }
+
+  private touch(topic: string): void {
+    this.topics.delete(topic);
+    this.topics.set(topic, true);
+  }
+
   private setMessages(topic: string, list: WireEvent[]): void {
-    const size = list.reduce((n, e) => n + e.payload.length + 64, 0);
+    const size = list.reduce((n, e) => n + this.eventBytes(e), 0);
     this.total += size - (this.sizes.get(topic) ?? 0);
     this.sizes.set(topic, size);
     this.messages.set(topic, list);
   }
 
-  /** Drops the oldest events of the largest topics until the cache fits. */
+  private replaceValues(topic: string, values: CachedTopic['values']): void {
+    const size = values.reduce((n, v) => n + this.eventBytes(v.event), 0);
+    this.total += size - (this.valueSizes.get(topic) ?? 0);
+    this.valueSizes.set(topic, size);
+    this.values.set(topic, values);
+  }
+
+  /** Evict whole optional cache entries; never truncate the authoritative live KV state. */
   private evict(): void {
-    while (this.total > this.limits.maxBytes) {
-      let biggest: string | undefined;
-      for (const [t, n] of this.sizes) if (!biggest || n > this.sizes.get(biggest)!) biggest = t;
-      const list = biggest ? this.messages.get(biggest) : undefined;
-      if (!biggest || !list || list.length === 0) return;
-      this.setMessages(biggest, list.slice(1));
-      this.markDirty(biggest, 'm');
+    while (this.total > this.limits.maxBytes || this.topics.size > 256) {
+      const topic = this.topics.keys().next().value;
+      if (topic === undefined) break;
+      this.total -= (this.sizes.get(topic) ?? 0) + (this.valueSizes.get(topic) ?? 0);
+      this.topics.delete(topic); this.sizes.delete(topic); this.valueSizes.delete(topic);
+      this.messages.delete(topic); this.values.delete(topic); this.dirty.delete(topic);
     }
   }
 
@@ -150,19 +199,21 @@ export class MessageCache {
     let kinds = this.dirty.get(topic);
     if (!kinds) this.dirty.set(topic, (kinds = new Set()));
     kinds.add(kind);
-    this.flushTimer ??= setTimeout(() => void this.flush(), 50);
+    if (!this.flushing) this.flushTimer ??= setTimeout(() => void this.flush(), 50);
   }
 
-  private async read(family: string, topic: string): Promise<unknown> {
-    let v = await this.store.get(family + encodeURIComponent(topic));
-    if (v === undefined) return undefined;
+  private async read(prefix: string, family: string, topic: string): Promise<unknown> {
+    let v = await this.store.store.get(prefix + family + encodeURIComponent(topic));
+    if (v === undefined || v.length > this.limits.maxBytes * 4) return undefined;
     if (this.cipher) v = await this.cipher.decrypt(v);
+    if (v.length > this.limits.maxBytes * 4) return undefined;
     return JSON.parse(v);
   }
 
-  private async write(family: string, topic: string, data: unknown): Promise<void> {
+  private async write(prefix: string, gen: number, family: string, topic: string, data: unknown): Promise<void> {
     let v = JSON.stringify(data);
     if (this.cipher) v = await this.cipher.encrypt(v);
-    await this.store.set(family + encodeURIComponent(topic), v);
+    if (gen !== this.generation || prefix !== this.store.prefix) return;
+    await this.store.store.set(prefix + family + encodeURIComponent(topic), v);
   }
 }

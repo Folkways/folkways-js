@@ -335,6 +335,9 @@ export class SubscriptionRegistry {
   private stateBytes = 0;
 
   get retainedStateBytes(): number { return this.stateBytes; }
+  resetCache(): void { this.opts.cache?.reset(); }
+  get cacheTopics(): number { return this.opts.cache?.size ?? 0; }
+  get cacheBytes(): number { return this.opts.cache?.bytes ?? 0; }
   get inboundCount(): number { return this.queuedCount + this.snapshotCount; }
   get inboundBytes(): number { return this.queuedBytes + this.snapshotBytes; }
 

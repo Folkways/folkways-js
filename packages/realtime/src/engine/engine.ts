@@ -320,6 +320,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.removeWakeListeners();
     this.publishes.close(err);
     this.registry.close(err);
+    this.registry.resetCache();
     this.emit('viewReset', true);
     this.setState('closed');
     this.rejectWaiters(err);
@@ -374,6 +375,8 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     const err = localError(Code.IdentityChanged, 'the token is for another identity');
     this.publishes.rejectAll(err);
     this.registry.close(err);
+    this.registry.resetCache();
+    this.restoredScopes.clear();
     this.emit('viewReset', false);
     // One user never sees another's cache on a shared device.
     const old = this.store.prefix;
@@ -404,6 +407,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
       return;
     }
     for (const item of items) {
+      if (scope !== this.store.prefix || this.closedForGood) return;
       if (this.publishes.ownsOutboxKey(item.key)) continue;
       if (Date.now() - item.createdAt > this.cfg.outboxMaxAgeMs) {
         await outbox.remove(item.key);
