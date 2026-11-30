@@ -27,6 +27,13 @@ function retainedEvent(event: WireEvent): WireEvent {
   return payload === event.payload ? event : { ...event, payload };
 }
 
+const INBOUND_COUNT = 4096;
+const INBOUND_BYTES = 16 * 1024 * 1024;
+function eventBytes(event: WireEvent): number {
+  return event.payload.buffer.byteLength + 128 + 2 * ((event.name?.length ?? 0) + (event.key?.length ?? 0) + event.publisher.length);
+}
+type CallbackWork = { fn: () => Promise<void>; count: number; bytes: number };
+
 /** How a subscription starts when there is no cursor to resume from. */
 export interface SubscribeSpec {
   readonly start: StartAt;
@@ -169,6 +176,10 @@ export class TopicEntry {
   readonly signals: ValueMaps = new Map();
   snapshotBuf?: { id: bigint; chunks: { events: readonly WireEvent[]; receivedAt: number; signalClock?: SignalPacketClock }[] };
   chain: Promise<void> = Promise.resolve();
+  readonly work: CallbackWork[] = [];
+  running = false;
+  snapshotCount = 0;
+  snapshotBytes = 0;
   cursorRecovered = false;
   /** Scratch state owned by the poll session. */
   poll = { emptyState: false, snapshotNext: false };
@@ -314,6 +325,13 @@ export class SubscriptionRegistry {
   private readonly expiryKeys = new Map<TopicEntry, Map<string, SignalExpiry>>();
   private readonly pendingValueChanges = new Set<TopicEntry>();
   private valueRefreshQueued = false;
+  private queuedCount = 0;
+  private queuedBytes = 0;
+  private snapshotCount = 0;
+  private snapshotBytes = 0;
+
+  get inboundCount(): number { return this.queuedCount + this.snapshotCount; }
+  get inboundBytes(): number { return this.queuedBytes + this.snapshotBytes; }
 
   constructor(private readonly opts: RegistryOptions) {
     this.now = opts.now ?? signalNow;
@@ -361,7 +379,7 @@ export class SubscriptionRegistry {
           if (values && !activeEntry.removed && activeEntry.listeners.has(listener)) {
             await listener.onSnapshot(this.freshSnapshot(values));
           }
-        });
+        }, (values?.length ?? 0) + 1, values?.reduce((n, d) => n + eventBytes(d.event), 0) ?? 0);
       }
       return entry;
     }
@@ -442,8 +460,8 @@ export class SubscriptionRegistry {
       resumed: gap.resumed,
     };
     this.opts.logger.info('gap', { topic: entry.name, reason: GapReason[gap.reason], resumed: gap.resumed });
-    this.each(entry, (l) => l.onGap(info));
     if (!gap.resumed) {
+      for (const listener of entry.listeners) void listener.onGap(info);
       this.fail(
         entry,
         new RealtimeError(Code.InvalidCursor, {
@@ -454,6 +472,7 @@ export class SubscriptionRegistry {
       );
       return false;
     }
+    this.each(entry, (l) => l.onGap(info));
     return true;
   }
 
@@ -486,12 +505,12 @@ export class SubscriptionRegistry {
       else if (delivery === DeliveryClass.LastValue) this.opts.cache?.setValues(entry.name, entry.kvList());
       const delivered: DeliveredEvent = { topic: entry.name, event: retained, delivery, replayed, fromSnapshot: false };
       const gen = entry.positionGen;
-      this.run(entry, async () => {
+      if (!this.run(entry, async () => {
         if (entry.removed || entry.listeners.size === 0) return;
         this.opts.observe?.(delivered);
         await Promise.all([...entry.listeners].filter((l) => accepts(l.types, delivery)).map((l) => l.onEvent(delivered)));
         if (numbered && delivery === DeliveryClass.Durable) await this.processed(entry, c, gen);
-      });
+      }, 1, eventBytes(retained))) break;
     }
     return fresh;
   }
@@ -499,12 +518,19 @@ export class SubscriptionRegistry {
   onSnapshot(entry: TopicEntry, s: Snapshot): void {
     if (entry.removed) return;
     if (!entry.snapshotBuf || entry.snapshotBuf.id !== s.snapshotId || s.chunk === 0) {
+      this.clearSnapshot(entry);
       entry.snapshotBuf = { id: s.snapshotId, chunks: [] };
     }
-    entry.snapshotBuf.chunks.push({ events: s.events, receivedAt: s.signalClock?.receivedAt ?? this.now(), signalClock: s.signalClock });
+    const events = s.events.map(retainedEvent);
+    const count = events.length + 1, bytes = events.reduce((n, e) => n + eventBytes(e), 0);
+    if (!this.fits(count, bytes)) { this.overflow(entry); return; }
+    this.snapshotCount += count; entry.snapshotCount += count;
+    this.snapshotBytes += bytes; entry.snapshotBytes += bytes;
+    entry.snapshotBuf.chunks.push({ events, receivedAt: s.signalClock?.receivedAt ?? this.now(), signalClock: s.signalClock });
     if (!s.lastChunk) return;
     const chunks = entry.snapshotBuf.chunks;
-    entry.snapshotBuf = undefined;
+    const snapshotCount = entry.snapshotCount, snapshotBytes = entry.snapshotBytes;
+    this.clearSnapshot(entry);
     const now = this.now();
     const hadValues = entry.signals.size > 0 || entry.kv.size > 0;
     entry.kv.clear();
@@ -552,14 +578,13 @@ export class SubscriptionRegistry {
       const fresh = this.freshSnapshot(delivered);
       await Promise.all([...entry.listeners].map((l) => l.onSnapshot(fresh.filter((d) => accepts(l.types, d.delivery)))));
       if (top) await this.processed(entry, top, gen);
-    });
+    }, snapshotCount, snapshotBytes);
   }
 
   onSubEnded(entry: TopicEntry, code: number, message: string): void {
     if (entry.removed) return;
-    this.drop(entry);
     const err = new RealtimeError(code, { message: message || 'subscription ended by the node', topic: entry.name, topicId: entry.topicId });
-    this.each(entry, (l) => l.onEnded(err));
+    this.terminate(entry, (l) => l.onEnded(err));
   }
 
   /**
@@ -595,7 +620,7 @@ export class SubscriptionRegistry {
       const wasActive = entry.wire === 'active';
       entry.wire = 'idle';
       entry.retype = false;
-      entry.snapshotBuf = undefined;
+      this.clearSnapshot(entry);
       entry.topicId = undefined;
       if (wasActive) this.each(entry, (l) => l.onResync());
     }
@@ -604,8 +629,7 @@ export class SubscriptionRegistry {
   /** Ends every entry (client closed). */
   close(err: RealtimeError): void {
     for (const entry of [...this.byName.values()]) {
-      this.drop(entry);
-      this.each(entry, (l) => l.onEnded(err));
+      this.terminate(entry, (l) => l.onEnded(err));
     }
     this.unsubscribes = [];
   }
@@ -752,19 +776,20 @@ export class SubscriptionRegistry {
         if (entry.removed) return;
         this.opts.viewCached?.(entry.name, delivered, entry.everActive);
         await Promise.all([...entry.listeners].map((l) => l.onCached?.(delivered.filter((d) => accepts(l.types, d.delivery)))));
-      });
+      }, delivered.length + 1, delivered.reduce((n, d) => n + eventBytes(d.event), 0));
     });
   }
 
   private fail(entry: TopicEntry, err: RealtimeError): void {
-    this.drop(entry);
-    this.each(entry, (l) => l.onFailed(err));
+    this.terminate(entry, (l) => l.onFailed(err));
   }
 
   private drop(entry: TopicEntry): void {
     entry.removed = true;
     entry.positionGen++;
-    entry.snapshotBuf = undefined;
+    this.clearSnapshot(entry);
+    for (const work of entry.work) this.releaseWork(work);
+    entry.work.length = 0;
     entry.kv.clear();
     this.clearSignals(entry);
     // Even if a handler is blocked, a retained view must drop the removed entry.
@@ -810,10 +835,59 @@ export class SubscriptionRegistry {
     });
   }
 
-  /** Appends to the entry's callback chain; a failing callback never stops the chain. */
-  private run(entry: TopicEntry, fn: () => Promise<void>): void {
-    entry.chain = entry.chain.then(fn).catch((err) => {
-      this.opts.logger.error('subscription callback failed', { topic: entry.name, err });
-    });
+  private fits(count: number, bytes: number): boolean {
+    return this.inboundCount + count <= INBOUND_COUNT && this.inboundBytes + bytes <= INBOUND_BYTES;
+  }
+
+  private clearSnapshot(entry: TopicEntry): void {
+    this.snapshotCount -= entry.snapshotCount;
+    this.snapshotBytes -= entry.snapshotBytes;
+    entry.snapshotCount = entry.snapshotBytes = 0;
+    entry.snapshotBuf = undefined;
+  }
+
+  private releaseWork(work: CallbackWork): void {
+    this.queuedCount -= work.count;
+    this.queuedBytes -= work.bytes;
+  }
+
+  private terminate(entry: TopicEntry, fn: (l: TopicListener) => void | Promise<void>): void {
+    const listeners = [...entry.listeners];
+    entry.listeners.clear();
+    this.drop(entry);
+    // Do not wait for a blocked application callback to report a terminal error.
+    for (const listener of listeners) {
+      try { void Promise.resolve(fn(listener)).catch((err) => this.opts.logger.error('subscription callback failed', { err })); }
+      catch (err) { this.opts.logger.error('subscription callback failed', { err }); }
+    }
+  }
+
+  private overflow(entry: TopicEntry): void {
+    this.fail(entry, new RealtimeError(Code.QueueFull, { topic: entry.name, local: true, message: 'inbound resource budget exceeded; resubscribe from the last processed cursor or an explicit start' }));
+    if (entry.wire !== 'idle') this.unsubscribes.push(entry);
+    this.opts.onChange();
+  }
+
+  /** One drain per topic. Dropping the entry releases waiting closures immediately. */
+  private run(entry: TopicEntry, fn: () => Promise<void>, count = 1, bytes = 0): boolean {
+    if (entry.removed) return false;
+    if (!this.fits(count, bytes)) { this.overflow(entry); return false; }
+    this.queuedCount += count;
+    this.queuedBytes += bytes;
+    entry.work.push({ fn, count, bytes });
+    if (!entry.running) {
+      entry.running = true;
+      entry.chain = Promise.resolve().then(async () => {
+        try {
+          while (entry.work.length) {
+            const work = entry.work.shift()!;
+            try { await work.fn(); }
+            catch (err) { this.opts.logger.error('subscription callback failed', { topic: entry.name, err }); }
+            finally { this.releaseWork(work); }
+          }
+        } finally { entry.running = false; }
+      });
+    }
+    return true;
   }
 }

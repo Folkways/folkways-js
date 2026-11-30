@@ -690,6 +690,27 @@ describe('SubscriptionRegistry', () => {
     expect(calls).toEqual(['failed:Forbidden']);
   });
 
+  it('fails explicitly on inbound overflow and releases queued work behind a blocked callback', async () => {
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    const { l, calls } = listener();
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    l.onEvent = () => blocked;
+    const e = r.add('chat/overflow', spec, l);
+    const deliver = (seq: bigint) => ({ topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, seq, 'x')] });
+    r.onDeliver(e, deliver(1n));
+    await Promise.resolve();
+    for (let i = 2; i <= 4200; i++) r.onDeliver(e, deliver(BigInt(i)));
+    expect(calls).toContain('failed:QueueFull');
+    expect(r.entries()).toHaveLength(0);
+    expect(r.inboundCount).toBe(1);
+    release();
+    await e.chain;
+    expect(r.inboundCount).toBe(0);
+    expect(r.inboundBytes).toBe(0);
+    expect(e.processed).toBeUndefined();
+  });
+
   it('runs callbacks in order and dedups by cursor across epochs', async () => {
     const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
     const { l, calls } = listener();
