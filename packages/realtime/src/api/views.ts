@@ -1,6 +1,6 @@
 import { type Engine, type StoredValue, type TopicEntry, DeliveryClass } from '../engine';
 import type { RealtimeError } from '../shared/errors';
-import { signalNow, signalTimerDelay } from '../shared/signal-clock';
+import { signalNow } from '../shared/signal-clock';
 import { Live } from './live';
 import { toMessage } from './message';
 import type { LiveView, Message, TopicMessage } from './types';
@@ -13,16 +13,14 @@ type Entry = TopicMessage & { readonly localId?: string; readonly ackedId?: stri
 /**
  * `topic.values(event)`: a ReadonlyMap of the current values that is also a
  * live view. kv values are keyed by key, signals by publisher (only those
- * whose estimated lifetime has not elapsed).
+ * within their server-derived or fallback lifetime).
  */
 export class ValuesView implements ReadonlyMap<string, Message>, LiveView<ReadonlyMap<string, Message>> {
   private readonly live: Live<ReadonlyMap<string, Message>>;
-  private timer?: ReturnType<typeof setTimeout>;
 
   /** @internal */
   constructor(
     private readonly read: () => ReadonlyMap<string, Message>,
-    private readonly nextExpiry: () => number | undefined,
     onError: (err: unknown) => void,
   ) {
     this.live = new Live<ReadonlyMap<string, Message>>(read(), onError);
@@ -31,12 +29,9 @@ export class ValuesView implements ReadonlyMap<string, Message>, LiveView<Readon
   readonly getSnapshot = (): ReadonlyMap<string, Message> => this.live.getSnapshot();
   readonly subscribe = (listener: () => void): (() => void) => this.live.subscribe(listener);
 
-  /** @internal Recomputes the snapshot; schedules the next signal expiry. */
+  /** @internal Recomputes the snapshot; expiry is managed by the registry. */
   refresh(): void {
-    clearTimeout(this.timer);
     this.live.set(this.read());
-    const at = this.nextExpiry();
-    if (at !== undefined && Number.isFinite(at)) this.timer = setTimeout(() => this.refresh(), signalTimerDelay(at, signalNow()));
   }
 
   get size(): number {
@@ -80,7 +75,6 @@ export class TopicViews {
   constructor(
     private readonly topic: string,
     private readonly engine: Engine,
-    private readonly signalTtlMs: number,
   ) {
     this.messages = new Live<readonly TopicMessage[]>([], this.onError);
   }
@@ -94,11 +88,9 @@ export class TopicViews {
     if (!v) {
       v = new ValuesView(
         () => this.readValues(event),
-        () => this.nextSignalExpiry(event),
         this.onError,
       );
       this.valueViews.set(k, v);
-      v.refresh(); // a view created after delivery still needs an expiry timer
     }
     return v;
   }
@@ -152,9 +144,9 @@ export class TopicViews {
   }
 
   /** Values changed without a stream event (snapshot, resync). */
-  refreshValues(): void {
+  readonly refreshValues = (): void => {
     for (const v of this.valueViews.values()) v.refresh();
-  }
+  };
 
   /** Shows a stream publish at once, as `pending`. */
   addPending(localId: string, m: Message, retry: () => Promise<void>): void {
@@ -220,7 +212,7 @@ export class TopicViews {
       for (const [name, byKey] of byName) {
         if (event !== undefined && name !== event) continue;
         for (const [key, v] of byKey) {
-          if (signals && (v.signalDeadline ?? v.receivedAt + this.signalTtlMs) <= now) continue;
+          if (signals && v.signalExpiresAt !== undefined && v.signalExpiresAt <= now) continue;
           // Across event names, keys are scoped by name: read/user:7, location/user:7.
           out.set(event === undefined && name !== '' ? `${name}/${key}` : key, toMessage({ topic: this.topic, event: v.event, delivery: v.delivery, replayed: false, fromSnapshot: true, fromCache: v.cached }));
         }
@@ -235,20 +227,4 @@ export class TopicViews {
     return out;
   }
 
-  private nextSignalExpiry(event: string | undefined): number | undefined {
-    let next: number | undefined;
-    const now = signalNow();
-    for (const entry of this.entries.keys()) {
-      for (const [name, byKey] of this.engine.values(entry).signals) {
-        if (event !== undefined && name !== event) continue;
-        for (const v of byKey.values()) {
-          if (v.delivery !== DeliveryClass.Ephemeral) continue;
-          const at = v.signalDeadline ?? v.receivedAt + this.signalTtlMs;
-          if (at <= now || !Number.isFinite(at)) continue;
-          if (next === undefined || at < next) next = at;
-        }
-      }
-    }
-    return next;
-  }
 }

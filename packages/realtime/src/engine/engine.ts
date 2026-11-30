@@ -69,6 +69,7 @@ export interface EngineConfig {
   pongTimeoutMs: number;
   cursorAckIntervalMs: number;
   offlineQueueMax: number;
+  signalTtlMs?: number;
   /** The local store port (memory unless an adapter is given). */
   store: Store;
   /** Outbox entries older than this are never resent (the node's idempotency window). */
@@ -170,6 +171,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.http = cfg.requestTransport ?? new HttpTransport(cfg.fetch);
     this.registry = new SubscriptionRegistry({
       cursorStore: this.store.cursors(),
+      signalTtlMs: cfg.signalTtlMs,
       logger: cfg.logger,
       onChange: () => this.session?.syncSubscriptions(),
       observe: (d) => this.emit('delivered', d),

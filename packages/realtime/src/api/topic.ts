@@ -89,7 +89,7 @@ export class Topic<E extends EventMap = EventMap, S extends keyof E & string = n
     protected readonly engine: Engine,
     protected readonly signalTtlMs: number,
   ) {
-    this.views = new TopicViews(name, engine, signalTtlMs);
+    this.views = new TopicViews(name, engine);
   }
 
   /**

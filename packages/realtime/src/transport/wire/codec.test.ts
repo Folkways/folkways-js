@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { decodeClientPacket, encodeServerPacket, event } from '../../../test/support/server-codec';
 import { Code } from '../../shared/codes';
 import { RealtimeError } from '../../shared/errors';
-import { signalNow } from '../../shared/signal-clock';
+import { signalDeadlineFromPacket, signalNow } from '../../shared/signal-clock';
 import { decodeServerPacket, encodeClientPacket } from './codec';
 import { AckMode, ContentType, DEFAULT_LIMITS, DeliveryClass, GapReason, OnGap, StartAt, type ClientMsg, type ServerMsg } from './model';
 
@@ -161,6 +161,24 @@ describe('server packets', () => {
     for (let i = 0; i < msgs.length; i++) expect(back[i]!.msg).toEqual(msgs[i]);
   });
 
+  it('decodes signal deadline and packet clock without losing the unsigned no-expiry sentinel', () => {
+    const serverTimeMs = 1_700_000_000_000n;
+    const events = [
+      event(4n, BIG, 0n, 'a', { delivery: DeliveryClass.Ephemeral, expiresAtMs: serverTimeMs + 30_000n }),
+      event(4n, BIG, 0n, 'b', { delivery: DeliveryClass.Ephemeral, expiresAtMs: 0xffff_ffff_ffff_ffffn }),
+      event(4n, BIG, 0n, 'c', { delivery: DeliveryClass.Ephemeral }),
+    ];
+    const frames = decodeServerPacket(encodeServerPacket([
+      { corr: 0n, msg: { type: 'deliver', topicId: 4n, delivery: DeliveryClass.Ephemeral, replayed: false,
+        events, signalClock: { serverTimeMs, receivedAt: 0 } } },
+      { corr: 0n, msg: { type: 'snapshot', topicId: 4n, snapshotId: 1n, chunk: 0, lastChunk: true, events } },
+    ]));
+    for (const f of frames) {
+      expect(f.msg).toMatchObject({ signalClock: { serverTimeMs, receivedAt: expect.any(Number) },
+        events: [{ expiresAtMs: serverTimeMs + 30_000n }, { expiresAtMs: 0xffff_ffff_ffff_ffffn }, { expiresAtMs: undefined }] });
+    }
+  });
+
   it('decodes frames from a node before the feature was introduced with the safe defaults', () => {
     const old = event(4n, BIG, 2n, 'x');
     const [d] = decodeServerPacket(
@@ -181,11 +199,14 @@ describe('server packets', () => {
     if (msg.type !== 'deliver') throw new Error('expected deliver');
     const after = signalNow();
     expect(msg.events[0]!.expiresAtMs).toBe(expiries[0]);
-    expect(msg.events[0]!.signalDeadline).toBeGreaterThanOrEqual(before + 300);
-    expect(msg.events[0]!.signalDeadline).toBeLessThanOrEqual(after + 300);
-    expect(msg.events[1]!.signalDeadline).toBe(Infinity);
-    expect(msg.events[2]!.signalDeadline).toBeLessThanOrEqual(after);
-    expect(msg.events[3]!.signalDeadline).toBeUndefined();
+    const clock = msg.signalClock!;
+    expect(clock.serverTimeMs).toBe(serverTime);
+    const deadline = (i: number) => signalDeadlineFromPacket(msg.events[i]!.expiresAtMs ?? 0n, clock.serverTimeMs, clock.receivedAt);
+    expect(deadline(0)).toBeGreaterThanOrEqual(before + 300);
+    expect(deadline(0)).toBeLessThanOrEqual(after + 300);
+    expect(deadline(1)).toBe(Infinity);
+    expect(deadline(2)).toBeLessThanOrEqual(after);
+    expect(deadline(3)).toBeUndefined();
   });
 
   it('decodes the rate limits of Welcome, leaving out the ones a node sends as 0', () => {

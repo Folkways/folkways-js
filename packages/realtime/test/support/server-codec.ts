@@ -199,7 +199,17 @@ function body(b: B, m: ServerMsg): [fb.ServerBody, number] {
   }
 }
 
-export function encodeServerPacket(frames: readonly ServerFrame[], ident = 'RTES', serverTimeMs = frames.some(({ msg }) => (msg.type === 'deliver' || msg.type === 'snapshot') && msg.events.some((e) => e.expiresAtMs)) ? BigInt(Date.now()) : 0n): Uint8Array {
+/**
+ * `serverTimeMs` defaults to the first frame's `signalClock`, else to now
+ * when any event carries expiry metadata (as the node does), else to absent.
+ */
+export function encodeServerPacket(frames: readonly ServerFrame[], ident = 'RTES', serverTimeMs?: bigint): Uint8Array {
+  if (serverTimeMs === undefined) {
+    const clock = frames.find((f) => (f.msg.type === 'deliver' || f.msg.type === 'snapshot') && f.msg.signalClock)?.msg;
+    const fromClock = clock && (clock.type === 'deliver' || clock.type === 'snapshot') ? clock.signalClock?.serverTimeMs : undefined;
+    const hasExpiry = frames.some(({ msg }) => (msg.type === 'deliver' || msg.type === 'snapshot') && msg.events.some((e) => e.expiresAtMs));
+    serverTimeMs = fromClock ?? (hasExpiry ? BigInt(Date.now()) : 0n);
+  }
   const b = new flatbuffers.Builder(256);
   const offs = frames.map((f) => {
     const [type, off] = body(b, f.msg);

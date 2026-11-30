@@ -101,7 +101,7 @@ export interface RealtimeOptions {
    * `{ messagesPerTopic: 100, maxBytes: 5 MB }`; `false` turns it off.
    */
   cache?: { messagesPerTopic?: number; maxBytes?: number } | false;
-  /** Fallback local signal view lifetime in ms when authoritative expiry metadata is unavailable. Default 5 000. */
+  /** Fallback signal lifetime in ms when server expiry metadata is absent. Default 5 000; 0 disables legacy retained signal state. */
   signalTtlMs?: number;
   /** HTTP long-poll tuning. */
   longPoll?: Partial<{ waitMs: number; maxEvents: number; emptyStateRecheckMs: number }>;
@@ -194,6 +194,8 @@ export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
           maxDelayMs: positive(rc?.maxDelayMs, 30_000, 'reconnect.maxDelayMs'),
           maxAttempts: positive(rc?.maxAttempts, Number.POSITIVE_INFINITY, 'reconnect.maxAttempts'),
         };
+  const signalTtlMs = positive(o.signalTtlMs, 5_000, 'signalTtlMs');
+  if (!Number.isFinite(signalTtlMs)) throw invalid('signalTtlMs must be finite');
   const engine: EngineConfig = {
     endpoints,
     token,
@@ -210,6 +212,7 @@ export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
     webSocketRetryMs: positive(o.webSocketRetryMs, 300_000, 'webSocketRetryMs'),
     pongTimeoutMs: positive(o.pongTimeoutMs, 10_000, 'pongTimeoutMs'),
     cursorAckIntervalMs: positive(o.cursorAckIntervalMs, 5_000, 'cursorAckIntervalMs'),
+    signalTtlMs,
     offlineQueueMax: o.offlineQueue === false ? 0 : positive(o.offlineQueue?.maxSize, 1_000, 'offlineQueue.maxSize'),
     store: o.store ?? memoryStore(),
     outboxMaxAgeMs: positive(o.outbox?.maxAgeMs, 600_000, 'outbox.maxAgeMs'),
@@ -235,6 +238,6 @@ export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
   return {
     engine,
     connectTimeoutMs: positive(o.connectTimeoutMs, 15_000, 'connectTimeoutMs'),
-    signalTtlMs: positive(o.signalTtlMs, 5_000, 'signalTtlMs'),
+    signalTtlMs,
   };
 }
