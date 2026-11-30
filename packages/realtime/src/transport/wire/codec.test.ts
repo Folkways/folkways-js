@@ -160,6 +160,24 @@ describe('server packets', () => {
     for (let i = 0; i < msgs.length; i++) expect(back[i]!.msg).toEqual(msgs[i]);
   });
 
+  it('decodes signal deadline and packet clock without losing the unsigned no-expiry sentinel', () => {
+    const serverTimeMs = 1_700_000_000_000n;
+    const events = [
+      event(4n, BIG, 0n, 'a', { delivery: DeliveryClass.Ephemeral, expiresAtMs: serverTimeMs + 30_000n }),
+      event(4n, BIG, 0n, 'b', { delivery: DeliveryClass.Ephemeral, expiresAtMs: 0xffff_ffff_ffff_ffffn }),
+      event(4n, BIG, 0n, 'c', { delivery: DeliveryClass.Ephemeral }),
+    ];
+    const frames = decodeServerPacket(encodeServerPacket([
+      { corr: 0n, msg: { type: 'deliver', topicId: 4n, delivery: DeliveryClass.Ephemeral, replayed: false,
+        events, signalClock: { serverTimeMs, receivedAt: 0 } } },
+      { corr: 0n, msg: { type: 'snapshot', topicId: 4n, snapshotId: 1n, chunk: 0, lastChunk: true, events } },
+    ]));
+    for (const f of frames) {
+      expect(f.msg).toMatchObject({ signalClock: { serverTimeMs, receivedAt: expect.any(Number) },
+        events: [{ expiresAtMs: serverTimeMs + 30_000n }, { expiresAtMs: 0xffff_ffff_ffff_ffffn }, { expiresAtMs: undefined }] });
+    }
+  });
+
   it('decodes frames from a node before the feature was introduced with the safe defaults', () => {
     const old = event(4n, BIG, 2n, 'x');
     const [d] = decodeServerPacket(
