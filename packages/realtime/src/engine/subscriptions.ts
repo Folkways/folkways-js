@@ -2,6 +2,7 @@ import { Code } from '../shared/codes';
 import { type Cursor, isAfter, sameCursor } from '../shared/cursor';
 import { RealtimeError } from '../shared/errors';
 import type { Logger } from '../shared/logger';
+import { signalNow } from '../shared/signal-clock';
 import {
   type Deliver,
   type Gap,
@@ -39,6 +40,8 @@ export interface DeliveredEvent {
   readonly fromSnapshot: boolean;
   /** Read from the local store, not yet confirmed by the live connection. */
   readonly fromCache?: boolean;
+  /** Local receipt-based deadline for signal snapshots, not a server timestamp. */
+  readonly signalExpiresAt?: number;
 }
 
 export interface ActiveInfo {
@@ -155,7 +158,7 @@ export class TopicEntry {
   readonly kv: ValueMaps = new Map();
   /** Latest signal per sender: event name → publisher → value. */
   readonly signals: ValueMaps = new Map();
-  snapshotBuf?: { id: bigint; events: WireEvent[] };
+  snapshotBuf?: { id: bigint; chunks: { events: readonly WireEvent[]; receivedAt: number }[] };
   chain: Promise<void> = Promise.resolve();
   cursorRecovered = false;
   /** Scratch state owned by the poll session. */
@@ -297,10 +300,13 @@ export class SubscriptionRegistry {
   private readonly signalTtlMs: number;
   private readonly expiry: ExpiryScheduler<SignalExpiry>;
   private readonly expiryKeys = new Map<TopicEntry, Map<string, SignalExpiry>>();
+  private readonly pendingValueChanges = new Set<TopicEntry>();
+  private valueRefreshQueued = false;
 
   constructor(private readonly opts: RegistryOptions) {
-    this.now = opts.now ?? Date.now;
+    this.now = opts.now ?? signalNow;
     this.signalTtlMs = opts.signalTtlMs ?? 5_000;
+    if (!Number.isFinite(this.signalTtlMs) || this.signalTtlMs < 0) throw new RangeError('signalTtlMs must be finite and non-negative');
     this.expiry = new ExpiryScheduler(this.now, (keys) => this.expireSignals(keys));
   }
 
@@ -339,7 +345,9 @@ export class SubscriptionRegistry {
         const values = entry.isState ? this.currentValues(entry).filter((d) => accepts(listener.types, d.delivery)) : undefined;
         this.run(entry, async () => {
           await listener.onActive(info);
-          if (values) await listener.onSnapshot(values);
+          if (values && !entry.removed && entry.listeners.has(listener)) {
+            await listener.onSnapshot(this.freshSnapshot(values));
+          }
         });
       }
       return entry;
@@ -473,13 +481,14 @@ export class SubscriptionRegistry {
   onSnapshot(entry: TopicEntry, s: Snapshot): void {
     if (entry.removed) return;
     if (!entry.snapshotBuf || entry.snapshotBuf.id !== s.snapshotId || s.chunk === 0) {
-      entry.snapshotBuf = { id: s.snapshotId, events: [] };
+      entry.snapshotBuf = { id: s.snapshotId, chunks: [] };
     }
-    entry.snapshotBuf.events.push(...s.events);
+    entry.snapshotBuf.chunks.push({ events: s.events, receivedAt: this.now() });
     if (!s.lastChunk) return;
-    const events = entry.snapshotBuf.events;
+    const chunks = entry.snapshotBuf.chunks;
     entry.snapshotBuf = undefined;
     const now = this.now();
+    const hadSignals = entry.signals.size > 0;
     entry.kv.clear();
     this.clearSignals(entry);
     const stateOnly = entry.isStateOnly;
@@ -496,14 +505,20 @@ export class SubscriptionRegistry {
     }
     let top: Cursor | undefined = s.fence;
     const delivered: DeliveredEvent[] = [];
-    for (const event of events) {
-      const delivery = entry.deliveryOf(event);
-      this.storeValue(entry, event, delivery, now);
-      if (!event.tombstone) delivered.push({ topic: entry.name, event, delivery, replayed: false, fromSnapshot: true });
-      if (event.seq === 0n) continue;
-      const c = { epoch: event.epoch, seq: event.seq };
-      if (!top || (c.epoch === top.epoch && c.seq > top.seq)) top = c;
+    for (const { events, receivedAt } of chunks) {
+      for (const event of events) {
+        const delivery = entry.deliveryOf(event);
+        this.storeValue(entry, event, delivery, receivedAt, false, now);
+        const signalExpiresAt = delivery === DeliveryClass.Ephemeral ? receivedAt + this.signalTtlMs : undefined;
+        if (!event.tombstone && (signalExpiresAt === undefined || signalExpiresAt > now)) {
+          delivered.push({ topic: entry.name, event, delivery, replayed: false, fromSnapshot: true, signalExpiresAt });
+        }
+        if (event.seq === 0n) continue;
+        const c = { epoch: event.epoch, seq: event.seq };
+        if (!top || (c.epoch === top.epoch && c.seq > top.seq)) top = c;
+      }
     }
+    if (hadSignals) this.queueValuesChanged(entry);
     if (stateOnly) {
       entry.received = top;
       entry.stored = undefined;
@@ -514,7 +529,9 @@ export class SubscriptionRegistry {
     this.opts.cache?.setValues(entry.name, entry.kvList());
     const gen = entry.positionGen;
     this.run(entry, async () => {
-      await Promise.all([...entry.listeners].map((l) => l.onSnapshot(delivered.filter((d) => accepts(l.types, d.delivery)))));
+      if (entry.removed) return;
+      const fresh = this.freshSnapshot(delivered);
+      await Promise.all([...entry.listeners].map((l) => l.onSnapshot(fresh.filter((d) => accepts(l.types, d.delivery)))));
       if (top) await this.processed(entry, top, gen);
     });
   }
@@ -589,11 +606,14 @@ export class SubscriptionRegistry {
   /** The current kv and signal values of a topic, as snapshot events. */
   currentValues(entry: TopicEntry): DeliveredEvent[] {
     const out: DeliveredEvent[] = [];
+    if (entry.removed) return out;
+    const now = this.now();
     for (const maps of [entry.kv, entry.signals]) {
       for (const byKey of maps.values()) {
         for (const { event, delivery, receivedAt } of byKey.values()) {
-          if (delivery === DeliveryClass.Ephemeral && receivedAt + this.signalTtlMs <= this.now()) continue;
-          out.push({ topic: entry.name, event, delivery, replayed: false, fromSnapshot: true });
+          const signalExpiresAt = delivery === DeliveryClass.Ephemeral ? receivedAt + this.signalTtlMs : undefined;
+          if (signalExpiresAt !== undefined && signalExpiresAt <= now) continue;
+          out.push({ topic: entry.name, event, delivery, replayed: false, fromSnapshot: true, signalExpiresAt });
         }
       }
     }
@@ -602,15 +622,27 @@ export class SubscriptionRegistry {
 
   // ------------------------------------------------------------ internals
 
-  private storeValue(entry: TopicEntry, event: WireEvent, delivery: DeliveryClass, now: number, cached = false): void {
+  private freshSnapshot(events: DeliveredEvent[]): DeliveredEvent[] {
+    const now = this.now();
+    return events.filter((d) => d.signalExpiresAt === undefined || d.signalExpiresAt > now);
+  }
+
+  private storeValue(entry: TopicEntry, event: WireEvent, delivery: DeliveryClass, now: number, cached = false, observedAt = now): void {
     entry.storeValue(event, delivery, now, cached);
     if (delivery !== DeliveryClass.Ephemeral) return;
+    // Refresh current state independently of application callback completion.
+    this.queueValuesChanged(entry);
     const name = event.name ?? '';
     const publisher = event.publisher;
     const id = JSON.stringify([name, publisher]);
     let keys = this.expiryKeys.get(entry);
     const existing = keys?.get(id);
-    if (event.tombstone) {
+    const deadline = now + this.signalTtlMs;
+    if (event.tombstone || deadline <= observedAt) {
+      // TTL zero disables retained signal state, not live message delivery.
+      const values = entry.signals.get(name);
+      values?.delete(publisher);
+      if (values?.size === 0) entry.signals.delete(name);
       if (existing) this.expiry.delete(existing);
       keys?.delete(id);
       if (keys?.size === 0) this.expiryKeys.delete(entry);
@@ -621,7 +653,7 @@ export class SubscriptionRegistry {
     keys.set(id, key);
     // The current protocol does not carry an authoritative expiry timestamp.
     // Preserve the existing local receipt-time TTL until that is available.
-    this.expiry.set(key, now + this.signalTtlMs);
+    this.expiry.set(key, deadline);
   }
 
   private clearSignals(entry: TopicEntry): void {
@@ -641,13 +673,33 @@ export class SubscriptionRegistry {
       if (values?.delete(publisher)) changed.add(entry);
       if (values?.size === 0) entry.signals.delete(name);
     }
-    for (const entry of changed) {
-      if (entry.removed) continue;
-      for (const listener of [...entry.listeners]) {
-        try { listener.onValuesChanged?.(); }
-        catch (err) { this.opts.logger.error('value listener failed', { topic: entry.name, err }); }
+    for (const entry of changed) this.queueValuesChanged(entry);
+  }
+
+  /** Coalesce wire frames and shared view consumers, outside the callback chain.
+   * Never invoke app code while the registry is mutating subscription state.
+   */
+  private queueValuesChanged(entry: TopicEntry): void {
+    if (entry.listeners.size === 0) return;
+    this.pendingValueChanges.add(entry);
+    if (this.valueRefreshQueued) return;
+    this.valueRefreshQueued = true;
+    queueMicrotask(() => {
+      this.valueRefreshQueued = false;
+      const entries = [...this.pendingValueChanges];
+      this.pendingValueChanges.clear();
+      const notified = new Set<() => void>();
+      for (const entry of entries) {
+        for (const listener of [...entry.listeners]) {
+          if (!entry.listeners.has(listener)) continue;
+          const refresh = listener.onValuesChanged;
+          if (!refresh || notified.has(refresh)) continue;
+          notified.add(refresh);
+          try { refresh.call(listener); }
+          catch (err) { this.opts.logger.error('value listener failed', { topic: entry.name, err }); }
+        }
       }
-    }
+    });
   }
 
   /** Hands listeners what an earlier page load cached, until the node answers. */
@@ -658,10 +710,12 @@ export class SubscriptionRegistry {
       if (entry.removed || (messages.length === 0 && values.length === 0)) return;
       const now = this.now();
       const fresh = !entry.everActive;
-      if (fresh) for (const v of values) this.storeValue(entry, v.event, v.delivery, now, true);
+      // Persistent state is KV only. Do not revive an old ephemeral value from disk.
+      const kv = values.filter((v) => v.delivery === DeliveryClass.LastValue);
+      if (fresh) for (const v of kv) this.storeValue(entry, v.event, v.delivery, now, true);
       const delivered: DeliveredEvent[] = [
         ...messages.map((event): DeliveredEvent => ({ topic: entry.name, event, delivery: entry.deliveryOf(event, DeliveryClass.Durable), replayed: true, fromSnapshot: false, fromCache: true })),
-        ...(fresh ? values.map((v): DeliveredEvent => ({ topic: entry.name, event: v.event, delivery: v.delivery, replayed: false, fromSnapshot: true, fromCache: true })) : []),
+        ...(fresh ? kv.map((v): DeliveredEvent => ({ topic: entry.name, event: v.event, delivery: v.delivery, replayed: false, fromSnapshot: true, fromCache: true })) : []),
       ];
       this.run(entry, async () => {
         await Promise.all([...entry.listeners].map((l) => l.onCached?.(delivered.filter((d) => accepts(l.types, d.delivery)))));
@@ -676,7 +730,10 @@ export class SubscriptionRegistry {
 
   private drop(entry: TopicEntry): void {
     entry.removed = true;
+    entry.snapshotBuf = undefined;
     this.clearSignals(entry);
+    // Even if a handler is blocked, a retained view must drop the removed entry.
+    this.queueValuesChanged(entry);
     if (this.byName.get(entry.name) === entry) this.byName.delete(entry.name);
     if (entry.topicId !== undefined && this.byId.get(entry.topicId) === entry) this.byId.delete(entry.topicId);
   }
