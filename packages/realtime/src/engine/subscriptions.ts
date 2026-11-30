@@ -7,6 +7,7 @@ import {
   type Deliver,
   type Gap,
   type Snapshot,
+  type SignalPacketClock,
   type SubAck,
   type SubscribeBody,
   type TopicCursor,
@@ -40,7 +41,7 @@ export interface DeliveredEvent {
   readonly fromSnapshot: boolean;
   /** Read from the local store, not yet confirmed by the live connection. */
   readonly fromCache?: boolean;
-  /** Local receipt-based deadline for signal snapshots, not a server timestamp. */
+  /** Local monotonic deadline derived from server metadata or the legacy fallback. */
   readonly signalExpiresAt?: number;
 }
 
@@ -88,6 +89,8 @@ export interface StoredValue {
   readonly event: WireEvent;
   readonly delivery: DeliveryClass;
   readonly receivedAt: number;
+  /** Monotonic deadline; Infinity denotes explicit no expiry. */
+  readonly signalExpiresAt?: number;
   /** Loaded from the local store; replaced by the first live snapshot. */
   readonly cached?: boolean;
 }
@@ -158,7 +161,7 @@ export class TopicEntry {
   readonly kv: ValueMaps = new Map();
   /** Latest signal per sender: event name → publisher → value. */
   readonly signals: ValueMaps = new Map();
-  snapshotBuf?: { id: bigint; chunks: { events: readonly WireEvent[]; receivedAt: number }[] };
+  snapshotBuf?: { id: bigint; chunks: { events: readonly WireEvent[]; receivedAt: number; signalClock?: SignalPacketClock }[] };
   chain: Promise<void> = Promise.resolve();
   cursorRecovered = false;
   /** Scratch state owned by the poll session. */
@@ -218,7 +221,7 @@ export class TopicEntry {
   }
 
   /** Records a kv or signal event in the value maps. */
-  storeValue(event: WireEvent, delivery: DeliveryClass, now: number, cached = false): void {
+  storeValue(event: WireEvent, delivery: DeliveryClass, now: number, cached = false, signalExpiresAt?: number): void {
     if (event.version && !cached) this.noteState({ epoch: event.epoch, seq: event.version });
     const maps = delivery === DeliveryClass.LastValue ? this.kv : delivery === DeliveryClass.Ephemeral ? this.signals : undefined;
     if (!maps) return;
@@ -231,7 +234,7 @@ export class TopicEntry {
       return;
     }
     if (!m) maps.set(name, (m = new Map()));
-    m.set(key, { event, delivery, receivedAt: now, cached });
+    m.set(key, { event, delivery, receivedAt: now, cached, signalExpiresAt });
   }
 
   /** The kv values as a flat list, for the cache. */
@@ -465,7 +468,9 @@ export class SubscriptionRegistry {
         entry.received = c;
       }
       fresh++;
-      this.storeValue(entry, event, delivery, now);
+      const receivedAt = d.signalClock?.receivedAt ?? now;
+      const deadline = this.signalDeadline(event, delivery, receivedAt, d.signalClock);
+      this.storeValue(entry, event, delivery, receivedAt, false, now, deadline);
       if (delivery === DeliveryClass.Durable && numbered) this.opts.cache?.addMessage(entry.name, event);
       else if (delivery === DeliveryClass.LastValue) this.opts.cache?.setValues(entry.name, entry.kvList());
       const delivered: DeliveredEvent = { topic: entry.name, event, delivery, replayed, fromSnapshot: false };
@@ -484,7 +489,7 @@ export class SubscriptionRegistry {
     if (!entry.snapshotBuf || entry.snapshotBuf.id !== s.snapshotId || s.chunk === 0) {
       entry.snapshotBuf = { id: s.snapshotId, chunks: [] };
     }
-    entry.snapshotBuf.chunks.push({ events: s.events, receivedAt: this.now() });
+    entry.snapshotBuf.chunks.push({ events: s.events, receivedAt: s.signalClock?.receivedAt ?? this.now(), signalClock: s.signalClock });
     if (!s.lastChunk) return;
     const chunks = entry.snapshotBuf.chunks;
     entry.snapshotBuf = undefined;
@@ -506,11 +511,11 @@ export class SubscriptionRegistry {
     }
     let top: Cursor | undefined = s.fence;
     const delivered: DeliveredEvent[] = [];
-    for (const { events, receivedAt } of chunks) {
+    for (const { events, receivedAt, signalClock } of chunks) {
       for (const event of events) {
         const delivery = entry.deliveryOf(event);
-        this.storeValue(entry, event, delivery, receivedAt, false, now);
-        const signalExpiresAt = delivery === DeliveryClass.Ephemeral ? receivedAt + this.signalTtlMs : undefined;
+        const signalExpiresAt = this.signalDeadline(event, delivery, receivedAt, signalClock);
+        this.storeValue(entry, event, delivery, receivedAt, false, now, signalExpiresAt);
         if (!event.tombstone && (signalExpiresAt === undefined || signalExpiresAt > now)) {
           delivered.push({ topic: entry.name, event, delivery, replayed: false, fromSnapshot: true, signalExpiresAt });
         }
@@ -611,8 +616,7 @@ export class SubscriptionRegistry {
     const now = this.now();
     for (const maps of [entry.kv, entry.signals]) {
       for (const byKey of maps.values()) {
-        for (const { event, delivery, receivedAt } of byKey.values()) {
-          const signalExpiresAt = delivery === DeliveryClass.Ephemeral ? receivedAt + this.signalTtlMs : undefined;
+        for (const { event, delivery, signalExpiresAt } of byKey.values()) {
           if (signalExpiresAt !== undefined && signalExpiresAt <= now) continue;
           out.push({ topic: entry.name, event, delivery, replayed: false, fromSnapshot: true, signalExpiresAt });
         }
@@ -628,8 +632,21 @@ export class SubscriptionRegistry {
     return events.filter((d) => d.signalExpiresAt === undefined || d.signalExpiresAt > now);
   }
 
-  private storeValue(entry: TopicEntry, event: WireEvent, delivery: DeliveryClass, now: number, cached = false, observedAt = now): void {
-    entry.storeValue(event, delivery, now, cached);
+  private signalDeadline(event: WireEvent, delivery: DeliveryClass, receivedAt: number, clock?: SignalPacketClock): number | undefined {
+    if (delivery !== DeliveryClass.Ephemeral) return undefined;
+    const expires = event.expiresAtMs;
+    if (expires === 0xffff_ffff_ffff_ffffn) return Infinity;
+    if (expires !== undefined && expires > 0n && clock && clock.serverTimeMs > 0n) {
+      // Subtract in bigint space before converting the remaining duration. Never
+      // compare a service Unix timestamp to the client's wall clock.
+      const remaining = expires - clock.serverTimeMs;
+      return receivedAt + Number(remaining);
+    }
+    return receivedAt + this.signalTtlMs;
+  }
+
+  private storeValue(entry: TopicEntry, event: WireEvent, delivery: DeliveryClass, now: number, cached = false, observedAt = now, signalExpiresAt = this.signalDeadline(event, delivery, now)): void {
+    entry.storeValue(event, delivery, now, cached, signalExpiresAt);
     if (delivery !== DeliveryClass.Ephemeral) return;
     // Refresh current state independently of application callback completion.
     this.queueValuesChanged(entry);
@@ -638,9 +655,9 @@ export class SubscriptionRegistry {
     const id = JSON.stringify([name, publisher]);
     let keys = this.expiryKeys.get(entry);
     const existing = keys?.get(id);
-    const deadline = now + this.signalTtlMs;
+    const deadline = signalExpiresAt ?? now + this.signalTtlMs;
     if (event.tombstone || deadline <= observedAt) {
-      // TTL zero disables retained signal state, not live message delivery.
+      // A zero legacy TTL or elapsed server deadline leaves no retained state.
       const values = entry.signals.get(name);
       values?.delete(publisher);
       if (values?.size === 0) entry.signals.delete(name);
@@ -649,11 +666,16 @@ export class SubscriptionRegistry {
       if (keys?.size === 0) this.expiryKeys.delete(entry);
       return;
     }
+    if (deadline === Infinity) {
+      // Explicitly non-expiring state has no scheduler entry, including after a refresh.
+      if (existing) this.expiry.delete(existing);
+      keys?.delete(id);
+      if (keys?.size === 0) this.expiryKeys.delete(entry);
+      return;
+    }
     if (!keys) this.expiryKeys.set(entry, (keys = new Map()));
     const key = existing ?? { entry, name, publisher };
     keys.set(id, key);
-    // The current protocol does not carry an authoritative expiry timestamp.
-    // Preserve the existing local receipt-time TTL until that is available.
     this.expiry.set(key, deadline);
   }
 
