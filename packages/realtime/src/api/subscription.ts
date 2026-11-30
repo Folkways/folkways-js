@@ -184,6 +184,11 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   }
 
   /** @internal */
+  onValuesChanged(): void {
+    if (!this.isTerminal()) this.views?.refreshValues();
+  }
+
+  /** @internal */
   onResync(): void {
     if (this.statusValue === 'active') this.setStatus('resyncing');
   }
