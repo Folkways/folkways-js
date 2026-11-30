@@ -119,6 +119,9 @@ export class Realtime {
     }
     return {
       activeTopics: entries.length, subscriptions, kvValues, signalValues,
+      inboundCount: this.engine.registry.inboundCount,
+      inboundBytes: this.engine.registry.inboundBytes,
+      retainedStateBytes: this.engine.registry.retainedStateBytes,
       pendingPublishes: this.engine.publishes.size,
       pendingPublishBytes: this.engine.publishes.bytes,
       ...this.views.counts(),

@@ -52,6 +52,9 @@ export interface ResourceDiagnostics {
   readonly subscriptions: number;
   readonly kvValues: number;
   readonly signalValues: number;
+  readonly inboundCount: number;
+  readonly inboundBytes: number;
+  readonly retainedStateBytes: number;
   readonly pendingPublishes: number;
   readonly pendingPublishBytes: number;
   readonly viewTopics: number;

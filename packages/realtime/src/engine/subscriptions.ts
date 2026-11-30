@@ -29,6 +29,8 @@ function retainedEvent(event: WireEvent): WireEvent {
 
 const INBOUND_COUNT = 4096;
 const INBOUND_BYTES = 16 * 1024 * 1024;
+const STATE_COUNT = 8192;
+const STATE_BYTES = 16 * 1024 * 1024;
 function eventBytes(event: WireEvent): number {
   return event.payload.buffer.byteLength + 128 + 2 * ((event.name?.length ?? 0) + (event.key?.length ?? 0) + event.publisher.length);
 }
@@ -329,7 +331,10 @@ export class SubscriptionRegistry {
   private queuedBytes = 0;
   private snapshotCount = 0;
   private snapshotBytes = 0;
+  private stateCount = 0;
+  private stateBytes = 0;
 
+  get retainedStateBytes(): number { return this.stateBytes; }
   get inboundCount(): number { return this.queuedCount + this.snapshotCount; }
   get inboundBytes(): number { return this.queuedBytes + this.snapshotBytes; }
 
@@ -500,7 +505,7 @@ export class SubscriptionRegistry {
       const retained = retainedEvent(event);
       const receivedAt = d.signalClock?.receivedAt ?? now;
       const deadline = this.signalDeadline(retained, delivery, receivedAt, d.signalClock);
-      this.storeValue(entry, retained, delivery, receivedAt, false, now, deadline);
+      if (!this.storeValue(entry, retained, delivery, receivedAt, false, now, deadline)) break;
       if (delivery === DeliveryClass.Durable && numbered) this.opts.cache?.addMessage(entry.name, retained);
       else if (delivery === DeliveryClass.LastValue) this.opts.cache?.setValues(entry.name, entry.kvList());
       const delivered: DeliveredEvent = { topic: entry.name, event: retained, delivery, replayed, fromSnapshot: false };
@@ -533,7 +538,7 @@ export class SubscriptionRegistry {
     this.clearSnapshot(entry);
     const now = this.now();
     const hadValues = entry.signals.size > 0 || entry.kv.size > 0;
-    entry.kv.clear();
+    this.clearValues(entry.kv);
     this.clearSignals(entry);
     const stateOnly = entry.isStateOnly;
     if (stateOnly) {
@@ -554,7 +559,7 @@ export class SubscriptionRegistry {
         const event = retainedEvent(incoming);
         const delivery = entry.deliveryOf(event);
         const signalExpiresAt = this.signalDeadline(event, delivery, receivedAt, signalClock);
-        this.storeValue(entry, event, delivery, receivedAt, false, now, signalExpiresAt);
+        if (!this.storeValue(entry, event, delivery, receivedAt, false, now, signalExpiresAt)) return;
         if (!event.tombstone && (signalExpiresAt === undefined || signalExpiresAt > now)) {
           delivered.push({ topic: entry.name, event, delivery, replayed: false, fromSnapshot: true, signalExpiresAt });
         }
@@ -676,12 +681,26 @@ export class SubscriptionRegistry {
     return deadline ?? receivedAt + this.signalTtlMs;
   }
 
-  private storeValue(entry: TopicEntry, event: WireEvent, delivery: DeliveryClass, now: number, cached = false, observedAt = now, signalExpiresAt = this.signalDeadline(event, delivery, now)): void {
+  private storeValue(entry: TopicEntry, event: WireEvent, delivery: DeliveryClass, now: number, cached = false, observedAt = now, signalExpiresAt = this.signalDeadline(event, delivery, now)): boolean {
+    const maps = delivery === DeliveryClass.LastValue ? entry.kv : delivery === DeliveryClass.Ephemeral ? entry.signals : undefined;
+    const name = event.name ?? '';
+    const key = delivery === DeliveryClass.LastValue ? event.key ?? event.publisher : event.publisher;
+    const previous = maps?.get(name)?.get(key);
+    const retain = !!maps && !event.tombstone && (signalExpiresAt === undefined || signalExpiresAt > observedAt);
+    if (maps) {
+      const count = this.stateCount + Number(retain) - Number(!!previous);
+      const bytes = this.stateBytes + (retain ? eventBytes(event) : 0) - (previous ? eventBytes(previous.event) : 0);
+      if (count > STATE_COUNT || bytes > STATE_BYTES) {
+        this.overflow(entry);
+        return false;
+      }
+      this.stateCount = count;
+      this.stateBytes = bytes;
+    }
     entry.storeValue(event, delivery, now, cached, signalExpiresAt);
     // Refresh current state independently of application callback completion.
     if (delivery !== DeliveryClass.Durable) this.queueValuesChanged(entry);
-    if (delivery !== DeliveryClass.Ephemeral) return;
-    const name = event.name ?? '';
+    if (delivery !== DeliveryClass.Ephemeral) return true;
     const publisher = event.publisher;
     const id = JSON.stringify([name, publisher]);
     let keys = this.expiryKeys.get(entry);
@@ -695,26 +714,35 @@ export class SubscriptionRegistry {
       if (existing) this.expiry.delete(existing);
       keys?.delete(id);
       if (keys?.size === 0) this.expiryKeys.delete(entry);
-      return;
+      return true;
     }
     if (deadline === Infinity) {
       // Explicitly non-expiring state has no scheduler entry, including after a refresh.
       if (existing) this.expiry.delete(existing);
       keys?.delete(id);
       if (keys?.size === 0) this.expiryKeys.delete(entry);
-      return;
+      return true;
     }
     if (!keys) this.expiryKeys.set(entry, (keys = new Map()));
     const key = existing ?? { entry, name, publisher };
     keys.set(id, key);
     this.expiry.set(key, deadline);
+    return true;
   }
 
   private clearSignals(entry: TopicEntry): void {
     const keys = this.expiryKeys.get(entry);
     if (keys) for (const key of keys.values()) this.expiry.delete(key);
     this.expiryKeys.delete(entry);
-    entry.signals.clear();
+    this.clearValues(entry.signals);
+  }
+
+  private clearValues(maps: ValueMaps): void {
+    for (const values of maps.values()) for (const v of values.values()) {
+      this.stateCount--;
+      this.stateBytes -= eventBytes(v.event);
+    }
+    maps.clear();
   }
 
   private expireSignals(keys: readonly SignalExpiry[]): void {
@@ -724,7 +752,12 @@ export class SubscriptionRegistry {
       ids?.delete(JSON.stringify([name, publisher]));
       if (ids?.size === 0) this.expiryKeys.delete(entry);
       const values = entry.signals.get(name);
-      if (values?.delete(publisher)) changed.add(entry);
+      const value = values?.get(publisher);
+      if (value && values?.delete(publisher)) {
+        this.stateCount--;
+        this.stateBytes -= eventBytes(value.event);
+        changed.add(entry);
+      }
       if (values?.size === 0) entry.signals.delete(name);
     }
     for (const entry of changed) this.queueValuesChanged(entry);
@@ -767,7 +800,7 @@ export class SubscriptionRegistry {
       const fresh = !entry.everActive;
       // Persistent state is KV only. Do not revive an old ephemeral value from disk.
       const kv = values.filter((v) => v.delivery === DeliveryClass.LastValue);
-      if (fresh) for (const v of kv) this.storeValue(entry, v.event, v.delivery, now, true);
+      if (fresh) for (const v of kv) if (!this.storeValue(entry, v.event, v.delivery, now, true)) return;
       const delivered: DeliveredEvent[] = [
         ...messages.map((event): DeliveredEvent => ({ topic: entry.name, event, delivery: entry.deliveryOf(event, DeliveryClass.Durable), replayed: true, fromSnapshot: false, fromCache: true })),
         ...(fresh ? kv.map((v): DeliveredEvent => ({ topic: entry.name, event: v.event, delivery: v.delivery, replayed: false, fromSnapshot: true, fromCache: true })) : []),
@@ -790,7 +823,7 @@ export class SubscriptionRegistry {
     this.clearSnapshot(entry);
     for (const work of entry.work) this.releaseWork(work);
     entry.work.length = 0;
-    entry.kv.clear();
+    this.clearValues(entry.kv);
     this.clearSignals(entry);
     // Even if a handler is blocked, a retained view must drop the removed entry.
     this.queueValuesChanged(entry);

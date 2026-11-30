@@ -711,6 +711,26 @@ describe('SubscriptionRegistry', () => {
     expect(e.processed).toBeUndefined();
   });
 
+  it('releases state bytes on overwrite, tombstone and terminal close', async () => {
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    const e = r.add('chat/state', spec, listener().l);
+    const deliver = (payload: string, tombstone = false) => r.onDeliver(e, {
+      topicId: 1n, delivery: DeliveryClass.LastValue, replayed: false,
+      events: [event(1n, 1n, 0n, payload, { key: 'a', tombstone })],
+    });
+    deliver('abc');
+    const before = r.retainedStateBytes;
+    expect(before).toBeGreaterThan(0);
+    deliver('abc');
+    expect(r.retainedStateBytes).toBe(before);
+    deliver('', true);
+    expect(r.retainedStateBytes).toBe(0);
+    deliver('xyz');
+    r.close(new RealtimeError(Code.ClientClosed));
+    expect(r.retainedStateBytes).toBe(0);
+    await e.chain;
+  });
+
   it('runs callbacks in order and dedups by cursor across epochs', async () => {
     const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
     const { l, calls } = listener();
