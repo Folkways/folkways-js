@@ -13,6 +13,7 @@ export class ExpiryScheduler<K> {
   get size(): number { return this.heap.length; }
 
   set(key: K, at: number): void {
+    if (!Number.isFinite(at)) throw new RangeError('expiry deadline must be finite');
     const i = this.positions.get(key);
     if (i === undefined) {
       this.positions.set(key, this.heap.length);
@@ -89,7 +90,9 @@ export class ExpiryScheduler<K> {
 
   private arm(): void {
     const at = this.heap[0]?.at;
-    if (this.timer !== undefined && this.armedAt === at) return;
+    // An already scheduled earlier wake is safe: it will recheck the heap.
+    // Do not cancel/recreate a timer on every refresh of the earliest key.
+    if (at !== undefined && this.timer !== undefined && this.armedAt !== undefined && this.armedAt <= at) return;
     clearTimeout(this.timer);
     this.timer = undefined;
     this.armedAt = at;
@@ -105,7 +108,7 @@ export class ExpiryScheduler<K> {
       } finally {
         this.arm();
       }
-    }, Math.min(2_147_483_647, Math.max(0, at - this.now())));
+    }, Math.min(2_147_483_647, Math.max(0, Math.ceil(at - this.now()))));
     // A timer for ephemeral state must not keep a Node process alive.
     (this.timer as unknown as { unref?: () => void }).unref?.();
   }
