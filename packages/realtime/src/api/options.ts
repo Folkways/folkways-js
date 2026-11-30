@@ -83,6 +83,8 @@ export interface RealtimeOptions {
    * with `false` every publish made during a pause does.
    */
   offlineQueue?: { maxSize?: number } | false;
+  /** Total queued, retrying and in-flight publishes. Defaults: 1,000 and 16 MiB estimated retained bytes. Acknowledged publishes reject with QueueFull; signals may be dropped. */
+  pendingPublishes?: { maxCount?: number; maxBytes?: number };
   /**
    * The local store: cursors and, with a persistent adapter, an outbox
    * that lets sends survive reloads and short outages and a cache of recent
@@ -152,6 +154,12 @@ const positive = (v: number | undefined, d: number, name: string): number => {
   return v;
 };
 
+const budget = (v: number | undefined, d: number, name: string): number => {
+  const n = v ?? d;
+  if (!Number.isSafeInteger(n) || n < 1) throw invalid(`${name} must be a positive safe integer`);
+  return n;
+};
+
 export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
   if (!o) throw invalid('options are required');
   const fromUrl = o.url ? endpointsFromUrl(o.url) : {};
@@ -214,6 +222,8 @@ export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
     cursorAckIntervalMs: positive(o.cursorAckIntervalMs, 5_000, 'cursorAckIntervalMs'),
     signalTtlMs,
     offlineQueueMax: o.offlineQueue === false ? 0 : positive(o.offlineQueue?.maxSize, 1_000, 'offlineQueue.maxSize'),
+    pendingPublishMax: budget(o.pendingPublishes?.maxCount, 1_000, 'pendingPublishes.maxCount'),
+    pendingPublishBytes: budget(o.pendingPublishes?.maxBytes, 16 * 1024 * 1024, 'pendingPublishes.maxBytes'),
     store: o.store ?? memoryStore(),
     outboxMaxAgeMs: positive(o.outbox?.maxAgeMs, 600_000, 'outbox.maxAgeMs'),
     cipher: o.cipher,

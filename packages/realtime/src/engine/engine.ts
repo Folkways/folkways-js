@@ -69,6 +69,8 @@ export interface EngineConfig {
   pongTimeoutMs: number;
   cursorAckIntervalMs: number;
   offlineQueueMax: number;
+  pendingPublishMax?: number;
+  pendingPublishBytes?: number;
   signalTtlMs?: number;
   /** The local store port (memory unless an adapter is given). */
   store: Store;
@@ -189,6 +191,8 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
       },
       {
         maxQueued: cfg.offlineQueueMax,
+        maxPending: cfg.pendingPublishMax,
+        maxPendingBytes: cfg.pendingPublishBytes,
         timeoutMs: cfg.publishTimeoutMs,
         retries: cfg.publishRetries,
         logger: cfg.logger,

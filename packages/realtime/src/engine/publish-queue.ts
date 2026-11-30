@@ -42,6 +42,8 @@ export interface PublishSink {
 export interface PublishQueueOptions {
   /** 0 disables the offline queue: publishes made while offline fail with NotConnected. */
   maxQueued: number;
+  maxPending?: number;
+  maxPendingBytes?: number;
   timeoutMs: number;
   retries: number;
   logger: Logger;
@@ -57,6 +59,7 @@ const THROTTLE_MAX_MS = 1_000;
 
 interface Entry {
   p: OutboundPublish;
+  bytes: number;
   resolve: (ack: PubAck | undefined) => void;
   reject: (err: RealtimeError) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -79,6 +82,7 @@ interface Entry {
  */
 export class PublishQueue {
   private seq = 0;
+  private pendingBytes = 0;
   private readonly entries = new Map<number, Entry>();
   private readonly queue: OutboundPublish[] = [];
   private flushScheduled = false;
@@ -96,6 +100,10 @@ export class PublishQueue {
 
   get size(): number {
     return this.entries.size;
+  }
+
+  get bytes(): number {
+    return this.pendingBytes;
   }
 
   get flow(): FlowState {
@@ -154,13 +162,20 @@ export class PublishQueue {
         return Promise.reject(localError(Code.QueueFull, `${why} (${this.opts.maxQueued})`));
       }
     }
+    // Count the retained backing allocation, not just the visible payload.
+    let bytes = body.payload.buffer.byteLength + 128 + 2 * (topic.length + (body.name?.length ?? 0) + (body.key?.length ?? 0));
+    for (const [k, v] of body.headers ?? []) bytes += 2 * (k.length + v.length) + 32;
+    if (this.entries.size >= (this.opts.maxPending ?? 1_000) || this.pendingBytes + bytes > (this.opts.maxPendingBytes ?? 16 * 1024 * 1024)) {
+      if (!wantsAck) return Promise.resolve(undefined);
+      return Promise.reject(localError(Code.QueueFull, 'pending publish budget exceeded'));
+    }
     const p: OutboundPublish = { id: ++this.seq, topic, body, wantsAck, createdAt, state: 'queued', attempts: 0, rateLimited: 0 };
     if (outbox) p.outboxKey = restoredKey ?? outbox.keyFor(body, createdAt);
     return new Promise<PubAck | undefined>((resolve, reject) => {
       // Offline with an outbox, a publish waits up to the outbox's age limit instead.
       const waitMs = outbox && !online ? Math.max(0, createdAt + outbox.maxAgeMs - Date.now()) : this.opts.timeoutMs;
       const timer = setTimeout(() => this.fail(p, localError(Code.Timeout, `no publish receipt within ${waitMs} ms`)), waitMs);
-      const entry: Entry = { p, resolve, reject, timer, signal };
+      const entry: Entry = { p, bytes, resolve, reject, timer, signal };
       if (signal) {
         entry.onAbort = () => {
           // Already written publishes may still be applied by the node.
@@ -169,6 +184,7 @@ export class PublishQueue {
         signal.addEventListener('abort', entry.onAbort, { once: true });
       }
       this.entries.set(p.id, entry);
+      this.pendingBytes += bytes;
       if (outbox && !restoredKey) {
         // The idempotency key is in the store before the first send.
         void outbox.put({ key: p.outboxKey!, topic, body, createdAt }).then(() => {
@@ -185,7 +201,9 @@ export class PublishQueue {
 
   /** Publishes not sent yet: queued, or waiting to be retried. */
   private held(): number {
-    return this.queue.length + [...this.entries.values()].filter((e) => e.p.state === 'waiting').length;
+    let count = 0;
+    for (const e of this.entries.values()) if (e.p.state !== 'inflight') count++;
+    return count;
   }
 
   /** Sends whatever is queued, if a session can take it and the node lets it. */
@@ -365,6 +383,7 @@ export class PublishQueue {
     const e = this.entries.get(p.id);
     if (!e) return undefined;
     this.entries.delete(p.id);
+    this.pendingBytes -= e.bytes;
     p.state = 'done';
     clearTimeout(e.timer);
     if (p.outboxKey) void this.opts.outbox?.remove(p.outboxKey);

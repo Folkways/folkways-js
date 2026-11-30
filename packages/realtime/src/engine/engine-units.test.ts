@@ -325,7 +325,7 @@ describe('packetize', () => {
 describe('PublishQueue', () => {
   const body = { topic: { name: 't/x' }, payload: new Uint8Array(1), ack: AckMode.Accepted };
 
-  function queue(opts: { online?: boolean; maxQueued?: number; timeoutMs?: number } = {}) {
+  function queue(opts: { online?: boolean; maxQueued?: number; maxPending?: number; maxPendingBytes?: number; timeoutMs?: number } = {}) {
     const sent: OutboundPublish[][] = [];
     const flows: string[] = [];
     let online = opts.online ?? true;
@@ -333,6 +333,8 @@ describe('PublishQueue', () => {
       { canSend: () => online, send: (items) => sent.push(items), refusal: () => undefined },
       {
         maxQueued: opts.maxQueued ?? 10,
+        maxPending: opts.maxPending,
+        maxPendingBytes: opts.maxPendingBytes,
         timeoutMs: opts.timeoutMs ?? 1_000,
         retries: 2,
         logger: silentLogger,
@@ -363,6 +365,33 @@ describe('PublishQueue', () => {
     q.sessionLost();
     q.flush();
     expect(sent[1]!.map((p) => p.id)).toEqual(sent[0]!.map((p) => p.id));
+  });
+
+  it('bounds connected, in-flight and queued publishes and frees capacity after settlement', async () => {
+    const { q, sent } = queue({ maxPending: 1 });
+    const first = q.submit('t/x', body, true);
+    await Promise.resolve();
+    expect(sent[0]).toHaveLength(1);
+    await expect(q.submit('t/x', body, true)).rejects.toMatchObject({ code: Code.QueueFull });
+    await expect(q.submit('t/x', body, false)).resolves.toBeUndefined();
+    q.acked(sent[0]![0]!, ack);
+    await first;
+    expect(q.bytes).toBe(0);
+    const second = q.submit('t/x', body, true);
+    await Promise.resolve();
+    q.acked(sent[1]![0]!, ack);
+    await second;
+    expect(q.size).toBe(0);
+  });
+
+  it('accounts for backing allocations, and releases the byte budget on timeout', async () => {
+    const { q } = queue({ online: false, maxPendingBytes: 1024, timeoutMs: 20 });
+    const data = { ...body, payload: new Uint8Array(700) };
+    const first = q.submit('t/x', data, true);
+    await expect(q.submit('t/x', data, true)).rejects.toMatchObject({ code: Code.QueueFull });
+    await expect(q.submit('t/x', { ...body, payload: new Uint8Array(2048).subarray(0, 1) }, true)).rejects.toMatchObject({ code: Code.QueueFull });
+    await expect(first).rejects.toMatchObject({ code: Code.Timeout });
+    expect(q.bytes).toBe(0);
   });
 
   it('bounds the offline queue and times out', async () => {
