@@ -232,6 +232,90 @@ describe('signal expiry', () => {
     expect(entry.signals.size).toBe(0);
   });
 
+  it('honors server deadlines longer and shorter than the fallback, and ignores expired state', async () => {
+    fakeClock();
+    const r = registry(5_000);
+    const entry = r.add('chat/1', spec, listener());
+    const serverTimeMs = 1_700_000_000_000n;
+    r.onDeliver(entry, { ...frame(
+      event('long', { expiresAtMs: serverTimeMs + 30_000n }),
+      event('short', { expiresAtMs: serverTimeMs + 1_000n }),
+      event('old', { expiresAtMs: serverTimeMs - 1n }),
+      event('legacy'),
+    ), signalClock: { serverTimeMs, receivedAt: 0 } });
+    const publishers = () => r.currentValues(entry).map((v) => v.event.publisher).sort();
+    expect(publishers()).toEqual(['legacy', 'long', 'short']);
+    vi.advanceTimersByTime(1_000);
+    expect(publishers()).toEqual(['legacy', 'long']);
+    vi.advanceTimersByTime(4_000);
+    expect(publishers()).toEqual(['long']);
+    vi.advanceTimersByTime(25_000);
+    expect(publishers()).toEqual([]);
+    expect(entry.signals.size).toBe(0);
+    await entry.chain;
+  });
+
+  it('handles no-expiry sentinel and both directions of refresh, with no timer for indefinite state', async () => {
+    fakeClock();
+    const r = registry(0);
+    const entry = r.add('chat/1', spec, listener());
+    const serverTimeMs = 1_700_000_000_000n;
+    const deliver = (expiresAtMs: bigint, tombstone = false) =>
+      r.onDeliver(entry, { ...frame(event('alice', { expiresAtMs, tombstone })), signalClock: { serverTimeMs, receivedAt: Date.now() } });
+    deliver(serverTimeMs + 100n);
+    expect(vi.getTimerCount()).toBe(1);
+    deliver(0xffff_ffff_ffff_ffffn);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(60_000);
+    expect(r.currentValues(entry)).toHaveLength(1);
+    deliver(serverTimeMs + 100n);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(100);
+    expect(r.currentValues(entry)).toEqual([]);
+    deliver(0xffff_ffff_ffff_ffffn);
+    deliver(0n, true);
+    expect(entry.signals.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await entry.chain;
+  });
+
+  it('uses each snapshot chunk packet clock and does not renew an existing server deadline', async () => {
+    fakeClock();
+    const snapshot = vi.fn();
+    const r = registry(5_000);
+    const entry = r.add('chat/1', spec, listener({ onSnapshot: snapshot }));
+    const serverTimeMs = 1_700_000_000_000n;
+    r.onSnapshot(entry, { topicId: 1n, snapshotId: 1n, chunk: 0, lastChunk: false,
+      signalClock: { serverTimeMs, receivedAt: 0 }, events: [event('old', { expiresAtMs: serverTimeMs + 100n })] });
+    vi.advanceTimersByTime(200);
+    r.onSnapshot(entry, { topicId: 1n, snapshotId: 1n, chunk: 1, lastChunk: true,
+      signalClock: { serverTimeMs: serverTimeMs + 200n, receivedAt: 200 },
+      events: [event('new', { expiresAtMs: serverTimeMs + 300n })] });
+    await entry.chain;
+    expect(snapshot.mock.calls[0]![0]).toEqual([expect.objectContaining({ event: expect.objectContaining({ publisher: 'new' }) })]);
+    vi.advanceTimersByTime(50);
+    r.onDeliver(entry, { ...frame(event('new', { expiresAtMs: serverTimeMs + 300n })),
+      signalClock: { serverTimeMs: serverTimeMs + 250n, receivedAt: 250 } });
+    vi.advanceTimersByTime(50);
+    expect(r.currentValues(entry)).toEqual([]);
+    await entry.chain;
+  });
+
+  it('falls back when a finite expiry has no packet clock, and ages a delayed dispatch from decode', async () => {
+    fakeClock();
+    const r = registry(100);
+    const entry = r.add('chat/1', spec, listener());
+    const serverTimeMs = 1_700_000_000_000n;
+    r.onDeliver(entry, frame(event('legacy', { expiresAtMs: serverTimeMs + 10_000n })));
+    vi.advanceTimersByTime(50);
+    r.onDeliver(entry, { ...frame(event('delayed', { expiresAtMs: serverTimeMs + 40n })),
+      signalClock: { serverTimeMs, receivedAt: 0 } });
+    expect(r.currentValues(entry).map((v) => v.event.publisher)).toEqual(['legacy']);
+    vi.advanceTimersByTime(50);
+    expect(entry.signals.size).toBe(0);
+    await entry.chain;
+  });
+
   it('allows zero TTL without retaining signals or suppressing live events, rejects infinite TTL', async () => {
     fakeClock();
     const onEvent = vi.fn();
