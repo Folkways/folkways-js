@@ -210,6 +210,7 @@ export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
     webSocketRetryMs: positive(o.webSocketRetryMs, 300_000, 'webSocketRetryMs'),
     pongTimeoutMs: positive(o.pongTimeoutMs, 10_000, 'pongTimeoutMs'),
     cursorAckIntervalMs: positive(o.cursorAckIntervalMs, 5_000, 'cursorAckIntervalMs'),
+    signalTtlMs: positive(o.signalTtlMs, 5_000, 'signalTtlMs'),
     offlineQueueMax: o.offlineQueue === false ? 0 : positive(o.offlineQueue?.maxSize, 1_000, 'offlineQueue.maxSize'),
     store: o.store ?? memoryStore(),
     outboxMaxAgeMs: positive(o.outbox?.maxAgeMs, 600_000, 'outbox.maxAgeMs'),
