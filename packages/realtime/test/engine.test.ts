@@ -1053,6 +1053,55 @@ describe('topic views', () => {
     expect(room.messages.getSnapshot()[0]!.status).toBe('sent');
   });
 
+  it('keeps signal views current while an application handler is blocked', async () => {
+    const { c, conn } = await connected({ signalTtlMs: 100 });
+    const room = c.topic('chat/blocked');
+    const typing = room.values('typing');
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    let started = false;
+    const sub = room.subscribe(async (m) => {
+      if (m.delivery === 'stream') {
+        started = true;
+        await blocked;
+      }
+    });
+    try {
+      const s = await conn.next('subscribe');
+      conn.reply(s.corr, {
+        type: 'subAck', topicId: 9n, delivery: DeliveryClass.Unspecified,
+        catchingUp: false, snapshotFollows: false,
+        deliveries: [DeliveryClass.Durable, DeliveryClass.Ephemeral],
+      });
+      await sub.ready;
+      conn.reply(0n, {
+        type: 'deliver', topicId: 9n, delivery: DeliveryClass.Unspecified, replayed: false,
+        events: [event(9n, EPOCH, 1n, 'blocked', { delivery: DeliveryClass.Durable, name: 'message' })],
+      });
+      await until(() => started);
+      conn.reply(0n, {
+        type: 'deliver', topicId: 9n, delivery: DeliveryClass.Unspecified, replayed: false,
+        events: [event(9n, 0n, 0n, 'typing', { delivery: DeliveryClass.Ephemeral, name: 'typing', publisher: 'bob' })],
+      });
+      await until(() => typing.has('bob'));
+      await until(() => !typing.has('bob'), 1_000, 'signal expiry during blocked handler');
+      expect(sub.cursor).toBeUndefined();
+      conn.reply(0n, {
+        type: 'deliver', topicId: 9n, delivery: DeliveryClass.Unspecified, replayed: false,
+        events: [event(9n, 0n, 0n, 'typing', { delivery: DeliveryClass.Ephemeral, name: 'typing', publisher: 'carol' })],
+      });
+      await until(() => typing.has('carol'));
+      conn.reply(0n, {
+        type: 'snapshot', topicId: 9n, snapshotId: 10n, chunk: 0, lastChunk: true, events: [],
+      });
+      await until(() => typing.size === 0, 1_000, 'empty snapshot clears signal view');
+      expect(sub.cursor).toBeUndefined();
+    } finally {
+      release();
+    }
+    await until(() => sub.cursor?.seq === 1n);
+  });
+
   it('keeps values per event name and expires signals after the TTL', async () => {
     const { c, conn } = await connected({ signalTtlMs: 60 });
     const room = c.topic('chat/45');
