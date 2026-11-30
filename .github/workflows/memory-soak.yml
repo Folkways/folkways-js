@@ -1,0 +1,33 @@
+name: Memory soak
+
+on:
+  pull_request:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: memory-soak-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  local:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .nvmrc
+      - run: pnpm install --frozen-lockfile
+      - name: Headless resource churn
+        env:
+          FOLKWAYS_MEMORY_SOAK: '1'
+          FOLKWAYS_SOAK_DURATION_MS: ${{ github.event_name == 'schedule' && '1800000' || '300000' }}
+        run: pnpm --filter @folkwaysio/realtime exec node --expose-gc node_modules/vitest/vitest.mjs run test/memory-soak.test.ts
