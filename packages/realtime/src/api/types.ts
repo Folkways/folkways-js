@@ -55,6 +55,10 @@ export interface ResourceDiagnostics {
   readonly inboundCount: number;
   readonly inboundBytes: number;
   readonly retainedStateBytes: number;
+  readonly cacheTopics: number;
+  readonly cacheBytes: number;
+  readonly inactiveCursors: number;
+  readonly viewMessageBytes: number;
   readonly pendingPublishes: number;
   readonly pendingPublishBytes: number;
   readonly viewTopics: number;

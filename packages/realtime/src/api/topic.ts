@@ -152,11 +152,12 @@ export class Topic<E extends EventMap = EventMap, S extends keyof E & string = n
           throw err;
         },
       );
-    view.addPending(localId, this.pendingMessage(event, data, body, localId), async () => {
+    const accepted = view.addPending(localId, this.pendingMessage(event, data, body, localId), async () => {
       if (view.generation !== generation) throw new RealtimeError(Code.Aborted, { topic: this.name, message: 'view lease ended', local: true });
-      view.retrying(localId);
+      if (!view.retrying(localId)) throw new RealtimeError(Code.Aborted, { topic: this.name, message: 'retry no longer available', local: true });
       await attempt();
     });
+    if (!accepted) return Promise.reject(new RealtimeError(Code.QueueFull, { topic: this.name, local: true, message: 'optimistic view budget exceeded' }));
     return attempt();
   }
 

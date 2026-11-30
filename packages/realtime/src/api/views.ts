@@ -1,5 +1,6 @@
 import { type Engine, type StoredValue, DeliveryClass } from '../engine';
-import type { RealtimeError } from '../shared/errors';
+import { Code } from '../shared/codes';
+import { RealtimeError } from '../shared/errors';
 import { signalNow } from '../shared/signal-clock';
 import { Live } from './live';
 import { toMessage } from './message';
@@ -7,6 +8,13 @@ import type { Message, TopicMessage, TopicView, ViewLease } from './types';
 
 /** Stream events kept in `topic.messages`, oldest dropped first. */
 export const MESSAGE_WINDOW = 100;
+const MESSAGE_BYTES = 16 * 1024 * 1024;
+const TOPIC_MESSAGE_BYTES = 2 * 1024 * 1024;
+function messageBytes(m: Message): number {
+  let bytes = m.payload.buffer.byteLength + m.payload.byteLength + 256;
+  for (const [k, v] of Object.entries(m.headers)) bytes += 2 * (k.length + v.length);
+  return bytes;
+}
 
 type Entry = TopicMessage & { readonly localId?: string; readonly ackedId?: string };
 
@@ -53,6 +61,7 @@ type LeaseDisposer = () => void;
 export class TopicViews {
   readonly messages: Live<readonly TopicMessage[]>;
   private list: Entry[] = [];
+  private bytes = 0;
   private messageRefs = 0;
   private messageGeneration = 0;
   private readonly valueViews = new Map<string | undefined, ValueSlot>();
@@ -62,6 +71,7 @@ export class TopicViews {
     private readonly topic: string,
     private readonly engine: Engine,
     private readonly onEmpty: () => void,
+    private readonly budget: { bytes: number },
   ) {
     this.messages = new Live<readonly TopicMessage[]>(EMPTY_MESSAGES, this.onError);
   }
@@ -109,6 +119,8 @@ export class TopicViews {
     return this.lease(this.messages, EMPTY_MESSAGES, () => {
       if (--this.messageRefs === 0) {
         this.messageGeneration++;
+        this.budget.bytes -= this.bytes;
+        this.bytes = 0;
         this.list = [];
         this.messages.set(EMPTY_MESSAGES);
       }
@@ -139,6 +151,8 @@ export class TopicViews {
   /** Invalidate leases and their snapshots on identity change or terminal close. */
   dispose(): void {
     this.messageGeneration++;
+    this.budget.bytes -= this.bytes;
+    this.bytes = 0;
     this.list = [];
     this.messages.set(EMPTY_MESSAGES);
     for (const slot of this.valueViews.values()) slot.live.set(EMPTY_VALUES);
@@ -186,9 +200,9 @@ export class TopicViews {
   };
 
   /** Shows a stream publish at once, as `pending`. */
-  addPending(localId: string, m: Message, retry: () => Promise<void>): void {
-    if (!this.hasMessages) return;
-    this.commit([...this.list, { ...m, localId, status: 'pending', retry }]);
+  addPending(localId: string, m: Message, retry: () => Promise<void>): boolean {
+    if (!this.hasMessages) return false;
+    return this.commit([...this.list, { ...m, localId, status: 'pending', retry }]);
   }
 
   /** PubAck: the send is `sent`; the delivered copy will replace it in place. */
@@ -221,8 +235,12 @@ export class TopicViews {
     this.update(localId, (e) => ({ ...e, status: 'failed', pending: false, error }));
   }
 
-  retrying(localId: string): void {
-    this.update(localId, (e) => ({ ...e, status: 'pending', pending: true, error: undefined }));
+  retrying(localId: string): boolean {
+    const i = this.list.findIndex((e) => e.localId === localId && e.status === 'failed');
+    if (i < 0) return false;
+    const next = [...this.list];
+    next[i] = { ...next[i]!, status: 'pending', pending: true, error: undefined };
+    return this.commit(next);
   }
 
   private update(localId: string, fn: (e: Entry) => Entry): void {
@@ -233,15 +251,29 @@ export class TopicViews {
     this.commit(next);
   }
 
-  private commit(next: Entry[]): void {
-    // Keep the window; never drop a send that has not settled.
-    while (next.length > MESSAGE_WINDOW) {
-      const i = next.findIndex((e) => e.status !== 'pending');
-      if (i < 0) break;
-      next.splice(i, 1);
+  private commit(next: Entry[]): boolean {
+    const allowance = Math.min(TOPIC_MESSAGE_BYTES, MESSAGE_BYTES - this.budget.bytes + this.bytes);
+    let bytes = 0, pendingBytes = 0, settled = 0;
+    for (const e of next) {
+      const size = messageBytes(e);
+      bytes += size;
+      if (e.status === 'pending') pendingBytes += size;
+      else settled++;
     }
+    if (pendingBytes > allowance) return false;
+    // History has its own window. Pending sends never displace one another.
+    while (settled > MESSAGE_WINDOW || bytes > allowance) {
+      const i = next.findIndex((e) => e.status !== 'pending');
+      if (i < 0) return false;
+      bytes -= messageBytes(next[i]!);
+      next.splice(i, 1);
+      settled--;
+    }
+    this.budget.bytes += bytes - this.bytes;
+    this.bytes = bytes;
     this.list = next;
     this.messages.set(Object.freeze([...next]));
+    return true;
   }
 
   private readValues(event: string | undefined): ReadonlyMap<string, Message> {
@@ -272,6 +304,8 @@ export class TopicViews {
 export class ViewRegistry {
   private readonly states = new Map<string, TopicViews>();
   private closed = false;
+  private readonly budget = { bytes: 0 };
+  get messageBytes(): number { return this.budget.bytes; }
   constructor(private readonly engine: Engine) {}
 
   get(name: string): TopicViews | undefined { return this.states.get(name); }
@@ -288,12 +322,13 @@ export class ViewRegistry {
   }
 
   private acquire(name: string): TopicViews {
-    if (this.closed) throw new Error('client closed');
+    if (this.closed) throw new RealtimeError(Code.ClientClosed, { local: true });
+    if (this.counts().viewLeases >= 1024) throw new RealtimeError(Code.QueueFull, { local: true, message: 'view lease budget exceeded' });
     let state = this.states.get(name);
     if (!state) {
       const owner = new TopicViews(name, this.engine, () => {
         if (this.states.get(name) === owner && owner.empty) this.states.delete(name);
-      });
+      }, this.budget);
       this.states.set(name, owner);
       state = owner;
     }
