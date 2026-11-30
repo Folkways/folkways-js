@@ -13,7 +13,7 @@ type Entry = TopicMessage & { readonly localId?: string; readonly ackedId?: stri
 /**
  * `topic.values(event)`: a ReadonlyMap of the current values that is also a
  * live view. kv values are keyed by key, signals by publisher (only those
- * younger than the signal TTL).
+ * within their server-derived or fallback lifetime).
  */
 export class ValuesView implements ReadonlyMap<string, Message>, LiveView<ReadonlyMap<string, Message>> {
   private readonly live: Live<ReadonlyMap<string, Message>>;
@@ -75,7 +75,6 @@ export class TopicViews {
   constructor(
     private readonly topic: string,
     private readonly engine: Engine,
-    private readonly signalTtlMs: number,
   ) {
     this.messages = new Live<readonly TopicMessage[]>([], this.onError);
   }
@@ -208,12 +207,12 @@ export class TopicViews {
 
   private readValues(event: string | undefined): ReadonlyMap<string, Message> {
     const out = new Map<string, Message>();
-    const cutoff = signalNow() - this.signalTtlMs;
+    const now = signalNow();
     const add = (byName: ReadonlyMap<string, ReadonlyMap<string, StoredValue>>, signals: boolean) => {
       for (const [name, byKey] of byName) {
         if (event !== undefined && name !== event) continue;
         for (const [key, v] of byKey) {
-          if (signals && v.receivedAt <= cutoff) continue;
+          if (signals && v.signalExpiresAt !== undefined && v.signalExpiresAt <= now) continue;
           // Across event names, keys are scoped by name: read/user:7, location/user:7.
           out.set(event === undefined && name !== '' ? `${name}/${key}` : key, toMessage({ topic: this.topic, event: v.event, delivery: v.delivery, replayed: false, fromSnapshot: true, fromCache: v.cached }));
         }
