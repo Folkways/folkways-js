@@ -256,6 +256,20 @@ describe('TokenManager', () => {
 });
 
 describe('ScopedStore', () => {
+  it('keeps active cursors while bounding inactive cursor history', async () => {
+    const raw = memoryStore();
+    const s = new ScopedStore(raw, silentLogger);
+    s.setScope('fw/s/u/');
+    const cursors = s.cursors();
+    cursors.retain?.('active');
+    await cursors.set('active', { epoch: 1n, seq: 1n });
+    for (let i = 0; i < 1100; i++) await cursors.set('t/' + i, { epoch: 1n, seq: 1n });
+    expect(s.inactiveCursorCount).toBe(1024);
+    expect(await cursors.get('active')).toEqual({ epoch: 1n, seq: 1n });
+    expect(await cursors.get('t/0')).toBeUndefined();
+    expect((await raw.keys('fw/s/u/c/')).length).toBe(1025);
+  });
+
   it('waits for the scope, keeps cursors forward-only and prunes topics no longer granted', async () => {
     const raw = memoryStore();
     const s = new ScopedStore(raw, silentLogger);

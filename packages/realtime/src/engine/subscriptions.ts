@@ -391,6 +391,7 @@ export class SubscriptionRegistry {
       }
       return entry;
     }
+    this.opts.cursorStore.retain?.(name);
     entry = new TopicEntry(name, spec, this.opts.cursorStore, this.opts.logger);
     entry.listeners.add(listener);
     this.byName.set(name, entry);
@@ -830,7 +831,10 @@ export class SubscriptionRegistry {
     this.clearSignals(entry);
     // Even if a handler is blocked, a retained view must drop the removed entry.
     this.queueValuesChanged(entry);
-    if (this.byName.get(entry.name) === entry) this.byName.delete(entry.name);
+    if (this.byName.get(entry.name) === entry) {
+      this.byName.delete(entry.name);
+      this.opts.cursorStore.release?.(entry.name);
+    }
     if (entry.topicId !== undefined && this.byId.get(entry.topicId) === entry) this.byId.delete(entry.topicId);
   }
 

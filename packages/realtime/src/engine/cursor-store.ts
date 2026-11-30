@@ -6,6 +6,8 @@ import type { Cursor } from '../shared/cursor';
  * the store port (`ScopedStore.cursors()`).
  */
 export interface CursorStore {
+  retain?(topic: string): void;
+  release?(topic: string): void;
   get(topic: string): Cursor | undefined | Promise<Cursor | undefined>;
   set(topic: string, cursor: Cursor): void | Promise<void>;
   delete?(topic: string): void | Promise<void>;
