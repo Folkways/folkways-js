@@ -124,6 +124,8 @@ export interface WireEvent {
    * where such events take no sequence number; absent otherwise.
    */
   readonly version?: bigint;
+  /** Absolute signal expiry in Unix ms; max u64 means no expiry, absent/zero means unknown. */
+  readonly expiresAtMs?: bigint;
 }
 
 /** A right granted by the node: `ops` on the topics `topic` (a pattern) matches. */
@@ -260,11 +262,18 @@ export interface Gap {
   readonly resumed: boolean;
 }
 
+/** Packet clock paired with the local monotonic time at decode. */
+export interface SignalPacketClock {
+  readonly serverTimeMs: bigint;
+  readonly receivedAt: number;
+}
+
 export interface Deliver {
   readonly topicId: bigint;
   readonly delivery: DeliveryClass;
   readonly replayed: boolean;
   readonly events: readonly WireEvent[];
+  readonly signalClock?: SignalPacketClock;
 }
 
 export interface Snapshot {
@@ -274,6 +283,7 @@ export interface Snapshot {
   readonly lastChunk: boolean;
   readonly fence?: Cursor;
   readonly events: readonly WireEvent[];
+  readonly signalClock?: SignalPacketClock;
 }
 
 export type ServerMsg =

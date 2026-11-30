@@ -1053,6 +1053,77 @@ describe('topic views', () => {
     expect(room.messages.getSnapshot()[0]!.status).toBe('sent');
   });
 
+  it('keeps signal views current while an application handler is blocked', async () => {
+    const { c, conn } = await connected({ signalTtlMs: 100 });
+    const room = c.topic('chat/blocked');
+    const typing = room.values('typing');
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    let started = false;
+    const sub = room.subscribe(async (m) => {
+      if (m.delivery === 'stream') {
+        started = true;
+        await blocked;
+      }
+    });
+    try {
+      const s = await conn.next('subscribe');
+      conn.reply(s.corr, {
+        type: 'subAck', topicId: 9n, delivery: DeliveryClass.Unspecified,
+        catchingUp: false, snapshotFollows: false,
+        deliveries: [DeliveryClass.Durable, DeliveryClass.Ephemeral],
+      });
+      await sub.ready;
+      conn.reply(0n, {
+        type: 'deliver', topicId: 9n, delivery: DeliveryClass.Unspecified, replayed: false,
+        events: [event(9n, EPOCH, 1n, 'blocked', { delivery: DeliveryClass.Durable, name: 'message' })],
+      });
+      await until(() => started);
+      conn.reply(0n, {
+        type: 'deliver', topicId: 9n, delivery: DeliveryClass.Unspecified, replayed: false,
+        events: [event(9n, 0n, 0n, 'typing', { delivery: DeliveryClass.Ephemeral, name: 'typing', publisher: 'bob' })],
+      });
+      await until(() => typing.has('bob'));
+      await until(() => !typing.has('bob'), 1_000, 'signal expiry during blocked handler');
+      expect(sub.cursor).toBeUndefined();
+      conn.reply(0n, {
+        type: 'deliver', topicId: 9n, delivery: DeliveryClass.Unspecified, replayed: false,
+        events: [event(9n, 0n, 0n, 'typing', { delivery: DeliveryClass.Ephemeral, name: 'typing', publisher: 'carol' })],
+      });
+      await until(() => typing.has('carol'));
+      conn.reply(0n, {
+        type: 'snapshot', topicId: 9n, snapshotId: 10n, chunk: 0, lastChunk: true, events: [],
+      });
+      await until(() => typing.size === 0, 1_000, 'empty snapshot clears signal view');
+      expect(sub.cursor).toBeUndefined();
+    } finally {
+      release();
+    }
+    await until(() => sub.cursor?.seq === 1n);
+  });
+
+  it('uses server signal deadlines in public WebSocket views instead of the fallback', async () => {
+    const { c, conn } = await connected({ signalTtlMs: 10 });
+    const room = c.topic('chat/server-expiry');
+    const sub = room.subscribe();
+    const s = await conn.next('subscribe');
+    conn.reply(s.corr, { type: 'subAck', topicId: 9n, delivery: DeliveryClass.Ephemeral, catchingUp: false, snapshotFollows: false, deliveries: [] });
+    await sub.ready;
+    const serverTimeMs = 1_700_000_000_000n;
+    conn.reply(0n, { type: 'deliver', topicId: 9n, delivery: DeliveryClass.Ephemeral, replayed: false,
+      signalClock: { serverTimeMs, receivedAt: 0 },
+      events: [
+        event(9n, 0n, 0n, 'long', { delivery: DeliveryClass.Ephemeral, publisher: 'long', expiresAtMs: serverTimeMs + 500n }),
+        event(9n, 0n, 0n, 'expired', { delivery: DeliveryClass.Ephemeral, publisher: 'expired', expiresAtMs: serverTimeMs }),
+      ] });
+    const values = room.values();
+    await until(() => values.has('long'));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(values.has('long')).toBe(true);
+    expect(values.has('expired')).toBe(false);
+    await until(() => values.size === 0, 2_000, 'server signal expiry');
+  });
+
   it('keeps values per event name and expires signals after the TTL', async () => {
     const { c, conn } = await connected({ signalTtlMs: 60 });
     const room = c.topic('chat/45');
@@ -1578,6 +1649,37 @@ describe('http long-poll', () => {
     expect(r.id).toBe(`${EPOCH}:1`);
     const call = http.calls.find((x) => x.frames[0]!.msg.type === 'publish')!;
     expect(call.token).toBe(c['engine'].tokens['token']);
+  });
+
+  it('uses server signal deadlines in HTTP snapshot views', async () => {
+    let polls = 0;
+    const serverTimeMs = 1_700_000_000_000n;
+    const http = new FakeRequestTransport(async (_path, _token, frames, signal) => {
+      const f = frames[0]!;
+      if (f.msg.type !== 'poll') return { frames: frames.map((fr) => ({ corr: fr.corr, msg: { type: 'pong', nonce: 1n, tsMs: 0 } as const })) };
+      if (++polls === 1) {
+        return { frames: [
+          { corr: f.corr, msg: { type: 'subAck', topicId: 7n, delivery: DeliveryClass.Ephemeral, catchingUp: false, snapshotFollows: true, deliveries: [] } },
+          { corr: f.corr, msg: { type: 'snapshot', topicId: 7n, snapshotId: 1n, chunk: 0, lastChunk: true,
+            signalClock: { serverTimeMs, receivedAt: 0 },
+            events: [event(7n, 0n, 0n, 'long', { delivery: DeliveryClass.Ephemeral, publisher: 'long', expiresAtMs: serverTimeMs + 500n })] } },
+          { corr: f.corr, msg: { type: 'pollEnd', timedOut: false, more: false } },
+        ] };
+      }
+      await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve()));
+      return { frames: [] };
+    });
+    const c = new Realtime({ endpoints: { http: 'http://fake' }, transports: ['http'],
+      token: mintToken('alice'), connectTimeoutMs: 0, signalTtlMs: 10, transportOverrides: { request: http } });
+    clients.push(c);
+    await c.connect();
+    const room = c.topic('chat/server-expiry');
+    const values = room.values();
+    await room.subscribe().ready;
+    await until(() => values.has('long'));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(values.has('long')).toBe(true);
+    await until(() => values.size === 0, 2_000, 'server signal expiry in poll');
   });
 
   it('resumes kv and signal changes of a room from the state version', async () => {

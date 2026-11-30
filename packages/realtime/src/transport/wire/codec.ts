@@ -1,3 +1,4 @@
+import { signalNow } from '../../shared/signal-clock';
 /**
  * FlatBuffers codec for the client side of Folkways protocol v1: encodes `RTEC` client
  * packets and decodes `RTES` server packets.
@@ -194,6 +195,7 @@ function decodeEvent(e: fb.Event | null, total: number): WireEvent {
   const uidHi = uid?.hi() ?? 0n;
   const uidLo = uid?.lo() ?? 0n;
   const version = e.version();
+  const expiresAtMs = e.expiresAtMs();
   return {
     topicId: e.topicId(),
     epoch: e.epoch(),
@@ -210,6 +212,7 @@ function decodeEvent(e: fb.Event | null, total: number): WireEvent {
     name: name === null || name === '' ? undefined : name,
     uid: uidHi === 0n && uidLo === 0n ? undefined : { hi: uidHi, lo: uidLo },
     version: version === 0n ? undefined : version,
+    expiresAtMs: expiresAtMs === 0n ? undefined : expiresAtMs,
   };
 }
 
@@ -420,13 +423,16 @@ export function decodeServerPacket(bytes: Uint8Array, maxBytes = Number.POSITIVE
     const root = bb.readInt32(0);
     if (root < 8 || root >= bytes.length) throw bad('root offset out of bounds');
     const packet = fb.ServerPacket.getRootAsServerPacket(bb);
+    const serverTimeMs = packet.serverTimeMs();
+    const signalClock = serverTimeMs === 0n ? undefined : { serverTimeMs, receivedAt: signalNow() };
     const n = checkLen(packet.framesLength(), 4, bytes.length);
     if (n < 1 || n > MAX_FRAMES_PER_PACKET) throw bad(`packet must hold 1..${MAX_FRAMES_PER_PACKET} frames`);
     const frames: ServerFrame[] = new Array(n);
     for (let i = 0; i < n; i++) {
       const f = packet.frames(i);
       if (!f) throw bad('missing frame');
-      frames[i] = { corr: f.corr(), msg: decodeServerBody(f, bytes.length) };
+      const msg = decodeServerBody(f, bytes.length);
+      frames[i] = { corr: f.corr(), msg: signalClock && (msg.type === 'deliver' || msg.type === 'snapshot') ? { ...msg, signalClock } : msg };
     }
     return frames;
   } catch (e) {

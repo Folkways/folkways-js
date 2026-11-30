@@ -52,6 +52,8 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   private resolveReady!: () => void;
   private rejectReady!: (e: RealtimeError) => void;
   private readonly entry: TopicEntry;
+  /** @internal Shared callback identity allows the registry to refresh a view once. */
+  readonly onValuesChanged?: () => void;
 
   constructor(
     readonly topic: string,
@@ -70,6 +72,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     });
     this.ready.catch(() => {}); // reported through `error` too; never unhandled
     this.onListenerError = (err) => engine.log.error('subscription listener threw', { topic, err });
+    this.onValuesChanged = views?.refreshValues;
     this.entry = engine.subscribe(topic, spec, this);
     if (this.views) {
       this.attached = true;
@@ -148,7 +151,8 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   async onEvent(d: DeliveredEvent): Promise<void> {
     if (this.isTerminal() || !this.wants(d)) return;
     const m = toMessage(d) as M;
-    this.views?.ingest(m);
+    // Signal views are refreshed by the registry, not by potentially blocked handlers.
+    if (d.delivery !== DeliveryClass.Ephemeral) this.views?.ingest(m);
     await this.deliver(m);
     if (m.cursor) this.cursorValue = m.cursor;
     this.emit('message', m);
