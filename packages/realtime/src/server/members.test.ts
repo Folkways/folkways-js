@@ -107,6 +107,66 @@ describe('backend topic membership', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it('refreshes the service credential once after an expired or invalid token, then sends the request again', async () => {
+    for (const code of [Code.AuthExpired, Code.AuthInvalid, Code.AuthRequired]) {
+      const tokens: string[] = [];
+      const fetch: FetchLike = vi.fn(async (_url, init) => {
+        tokens.push(init.headers.Authorization!);
+        return tokens.length === 1 ? response(401, { code, message: 'refused' }) : response(204);
+      });
+      const api = new Rest({ ...options, fetch });
+      await expect(api.members.clear(topic)).resolves.toBeUndefined();
+      expect(tokens).toHaveLength(2);
+      expect(tokens[0]).not.toBe(tokens[1]);
+      // The replacement is cached: the next call does not sign again.
+      await api.members.clear(topic);
+      expect(tokens[2]).toBe(tokens[1]);
+    }
+  });
+
+  it('retries a 401 only once', async () => {
+    const fetch = vi.fn(async () => response(401, { code: Code.AuthExpired, message: 'expired' }));
+    const api = new Rest({ ...options, fetch });
+    await expect(api.members.clear(topic)).rejects.toMatchObject({ code: Code.AuthExpired });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry forbidden, rate-limited or failed service responses', async () => {
+    for (const [status, code] of [[403, Code.Forbidden], [429, Code.RateLimited], [500, Code.Internal], [503, Code.Unavailable]] as const) {
+      const fetch = vi.fn(async () => response(status, { code, message: 'no' }));
+      const api = new Rest({ ...options, fetch });
+      await expect(api.members.add(topic, ['alice'], ['subscribe'])).rejects.toMatchObject({ code });
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('mints one replacement when concurrent requests are refused with the same token', async () => {
+    let first: string | undefined;
+    const tokens: string[] = [];
+    const fetch: FetchLike = vi.fn(async (_url, init) => {
+      const token = init.headers.Authorization!;
+      first ??= token;
+      tokens.push(token);
+      return token === first ? response(401, { code: Code.AuthExpired, message: 'expired' }) : response(204);
+    });
+    const api = new Rest({ ...options, fetch });
+    await Promise.all([api.members.clear(topic), api.members.clear(topic), api.members.clear(topic)]);
+    expect(tokens).toHaveLength(6);
+    expect(new Set(tokens).size).toBe(2);
+  });
+
+  it('treats a revocation answered to the retried request as terminal', async () => {
+    let calls = 0;
+    const fetch = vi.fn(async () => (++calls === 1
+      ? response(401, { code: Code.AuthExpired, message: 'expired' })
+      : response(401, { code: Code.AuthRevoked, message: 'revoked' })));
+    const api = new Rest({ ...options, fetch });
+    await expect(api.members.clear(topic)).rejects.toMatchObject({ code: Code.AuthRevoked });
+    await expect(api.members.list(topic)).rejects.toMatchObject({ code: Code.AuthRevoked });
+    await expect(api.publish(topic, 'message', 'x')).rejects.toMatchObject({ code: Code.AuthRevoked });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('aborts a timed-out request without retrying', async () => {
     const fetch: FetchLike = vi.fn(async (_url, init) => new Promise<never>((_resolve, reject) => {
       const abort = () => reject(new Error('aborted'));

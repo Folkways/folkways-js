@@ -17,6 +17,19 @@ function fallbackCode(status: number): number {
   }
 }
 
+/** HTTP status of a JSON service failure, kept off the public error type. */
+const statuses = new WeakMap<RealtimeError, number>();
+
+/** The HTTP status that produced `err`, when it came from a JSON service response. */
+export function httpStatusOf(err: unknown): number | undefined {
+  return err instanceof RealtimeError ? statuses.get(err) : undefined;
+}
+
+function withStatus(err: RealtimeError, status: number): RealtimeError {
+  statuses.set(err, status);
+  return err;
+}
+
 export function jsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -42,14 +55,14 @@ export async function requestJson(
   }
   if (res.status === expected && expected === 200 && parsed !== undefined) return parsed;
   if (res.status >= 200 && res.status < 300) {
-    throw new RealtimeError(Code.BadFrame, { message: 'unexpected JSON service response', topic });
+    throw withStatus(new RealtimeError(Code.BadFrame, { message: 'unexpected JSON service response', topic }), res.status);
   }
   const error = jsonObject(parsed) ? parsed : undefined;
   const code = typeof error?.code === 'number' && Number.isInteger(error.code) && error.code > 0 && error.code < 1000 ? error.code : fallbackCode(res.status);
   const wait = error?.retry_after_ms;
-  throw new RealtimeError(code, {
+  throw withStatus(new RealtimeError(code, {
     message: typeof error?.message === 'string' ? error.message : `HTTP ${res.status} from ${path}`,
     retryAfterMs: typeof wait === 'number' && Number.isFinite(wait) && wait >= 0 ? wait : parseRetryAfter(res.headers.get('retry-after')),
     topic,
-  });
+  }), res.status);
 }

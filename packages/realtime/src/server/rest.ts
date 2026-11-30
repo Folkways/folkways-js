@@ -9,7 +9,7 @@ import { assertServerPublishTopic } from '../shared/topic';
 import { AckMode, type FetchLike, HttpTransport, type PublishBody, decodeServerPacket, encodeClientPacket } from '../transport';
 import { type Signer, type SigningKey, importSigner, signJwt } from './sign';
 import { createMembersApi, type MembersApi } from './members';
-import { requestJson } from './json';
+import { httpStatusOf, requestJson } from './json';
 import { createDmApi, type DmApi } from './dm';
 import { validIdentity } from './identity';
 
@@ -222,7 +222,7 @@ export class Rest {
     let frames = reply.packets.flatMap((p) => decodeServerPacket(p));
     this.checkRevocation(frames);
     if (reply.status === 401) {
-      this.own = undefined;
+      this.forgetOwn(token);
       token = await this.ownToken();
       reply = await this.withTimeout((signal) => this.http.request(this.base, '/v1/publish', token, packet, signal));
       frames = reply.packets.flatMap((p) => decodeServerPacket(p));
@@ -236,9 +236,25 @@ export class Rest {
     throw new RealtimeError(Code.Unavailable, { message: `HTTP ${reply.status} without a receipt`, topic, retryAfterMs: reply.retryAfterMs });
   }
 
-  /** Service JSON operations share the same credential cache and revocation latch as publish. */
+  /**
+   * Service JSON operations share the same credential cache, refresh policy
+   * and revocation latch as publish. A 401 other than `AuthRevoked` is
+   * answered before the service changes anything, so it is refreshed and
+   * sent once more; every other failure is returned as it is, because it may
+   * follow a partially applied mutation.
+   */
   private async json(path: string, body: object, status: 200 | 204, topic?: string): Promise<unknown> {
     const token = await this.ownToken();
+    try {
+      return await this.jsonOnce(path, body, status, topic, token);
+    } catch (err) {
+      if (!(err instanceof RealtimeError) || err.code === Code.AuthRevoked || httpStatusOf(err) !== 401) throw err;
+      this.forgetOwn(token);
+    }
+    return this.jsonOnce(path, body, status, topic, await this.ownToken());
+  }
+
+  private async jsonOnce(path: string, body: object, status: 200 | 204, topic: string | undefined, token: string): Promise<unknown> {
     try {
       return await this.withTimeout((signal) => requestJson(this.opts.fetch, this.base, path, token, body, status, signal, topic));
     } catch (err) {
@@ -246,9 +262,17 @@ export class Rest {
         this.revoked = err;
         this.own = undefined;
       }
-      // No automatic retry: a failed response may follow a partially applied mutation.
       throw err;
     }
+  }
+
+  /**
+   * Drops the cached service token if it is still `rejected`. Concurrent
+   * requests refused with the same token must not discard the one another
+   * request already minted to replace it.
+   */
+  private forgetOwn(rejected: string): void {
+    if (this.own?.token === rejected) this.own = undefined;
   }
 
   private checkRevocation(frames: ReturnType<typeof decodeServerPacket>): void {

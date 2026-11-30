@@ -73,11 +73,18 @@ describe('backend kick and revoke', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
-  it.each([[401, Code.AuthExpired], [429, Code.QuotaExceeded], [429, Code.RateLimited], [503, Code.Unavailable]])('preserves service errors without automatic retries (%s/%s)', async (status, code) => {
+  it.each([[429, Code.QuotaExceeded], [429, Code.RateLimited], [503, Code.Unavailable]])('preserves service errors without automatic retries (%s/%s)', async (status, code) => {
     const fetch = vi.fn(async () => response(status, { code, message: 'refused', retry_after_ms: 1200 }));
     const api = new Rest({ ...options, fetch });
     await expect(api.revoke('token-id')).rejects.toMatchObject({ code, retryAfterMs: 1200, local: false });
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends a revocation once more with a fresh credential after an expired token, and no further', async () => {
+    const fetch = vi.fn(async () => response(401, { code: Code.AuthExpired, message: 'refused', retry_after_ms: 1200 }));
+    const api = new Rest({ ...options, fetch });
+    await expect(api.revoke('token-id')).rejects.toMatchObject({ code: Code.AuthExpired, retryAfterMs: 1200, local: false });
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it('rejects an unexpected success status', async () => {

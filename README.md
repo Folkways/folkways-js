@@ -104,7 +104,7 @@ Use the backend SDK to manage a topic configured with `access: members`. With a 
 - `await folkways.members.remove('private/room', ['bob'])`
 - `await folkways.members.clear('private/room')` removes every member.
 
-Both add and set replace the specified identities' operations, rather than merging them. Membership does not override token or topic-rule restrictions. Changes are acknowledged after storage; if a mutation fails with Unavailable or times out, removals may already apply and grants may not. Inspect the current list or explicitly retry the intended change; the SDK does not automatically repeat JSON mutations.
+Both add and set replace the specified identities' operations, rather than merging them. Membership does not override token or topic-rule restrictions. Changes are acknowledged after storage; if a mutation fails with Unavailable or times out, removals may already apply and grants may not. Inspect the current list or explicitly retry the intended change. The SDK repeats a backend request only once, after a 401 other than `AuthRevoked`, with a freshly signed service credential: the service refuses those before changing anything. It never repeats a request after a timeout, a network error, a 403, a 429 or a 5xx.
 
 ## Direct and group messages
 
@@ -112,7 +112,7 @@ Open a room from your trusted backend with `await folkways.dm.open(['alice', 'bo
 
 Use a rule matching `dm/>` (or your custom prefix). The backend needs `publish` on both the room and every member's personal topic. Rooms are stable for the same segment, prefix and member set; room names are not access credentials. A members-only rule adds missing members without resetting existing permissions. Two to fifty distinct members are supported.
 
-Repeat the same request after a partial failure to recover unsent invitations within the service's bounded deduplication window (up to ten minutes, subject to retained idempotency state). Each invitation has a `duplicate` flag. Changing the invitation data can send new invitations to the same room. The SDK does not automatically repeat a failed request.
+Repeat the same request after a partial failure to recover unsent invitations within the service's bounded deduplication window (up to ten minutes, subject to retained idempotency state). Each invitation has a `duplicate` flag. Changing the invitation data can send new invitations to the same room. Apart from the single credential refresh after a 401, the SDK does not automatically repeat a failed request.
 
 ## Disconnecting clients and revoking tokens
 
@@ -123,7 +123,7 @@ The backend SDK exposes `issued.jti` on the result of `createToken()`. Keep the 
 
 These operations return no value on success and do not confirm that an identity or token existed. They apply to the receiving service instance; revocations are in memory, do not survive a restart, and must not be treated as a global ban. To prevent future access, stop issuing credentials for the identity and revoke its outstanding token identifiers.
 
-The client treats `AuthRevoked` as terminal, including after a kick; provide an explicitly authorized fresh token before reconnecting. The backend does not automatically retry kick or revoke requests. Revocation of its own credential stops authenticated operations on that SDK instance.
+The client treats `AuthRevoked` as terminal, including after a kick; provide an explicitly authorized fresh token before reconnecting. Apart from the single credential refresh after a 401, the backend does not automatically retry kick or revoke requests. Revocation of its own credential stops authenticated operations on that SDK instance.
 
 ## Entry points
 
