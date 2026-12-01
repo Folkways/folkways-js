@@ -193,6 +193,7 @@ export class TopicEntry {
   readonly signals: ValueMaps = new Map();
   snapshotBuf?: { id: bigint; top?: Cursor; delivered: DeliveredEvent[] };
   chain: Promise<void> = Promise.resolve();
+  cursorIO: Promise<void> = Promise.resolve();
   readonly work: CallbackWork[] = [];
   running = false;
   snapshotCount = 0;
@@ -206,10 +207,12 @@ export class TopicEntry {
     readonly spec: SubscribeSpec,
     store: CursorStore,
     log: Logger,
+    previousIO?: Promise<void>,
   ) {
+    if (previousIO) this.cursorIO = previousIO;
     this.loading = spec.resume
-      ? Promise.resolve()
-          .then(() => store.get(name))
+      ? this.cursorIO
+          .then(() => this.removed ? undefined : store.get(name))
           .then((c) => {
             this.stored = c ?? undefined;
           })
@@ -336,6 +339,7 @@ interface SignalExpiry { entry: TopicEntry; name: string; publisher: string; }
 export class SubscriptionRegistry {
   private readonly byName = new Map<string, TopicEntry>();
   private readonly byId = new Map<bigint, TopicEntry>();
+  private readonly draining = new Set<TopicEntry>();
   private unsubscribes: TopicEntry[] = [];
   private readonly now: () => number;
   private readonly signalTtlMs: number;
@@ -382,8 +386,19 @@ export class SubscriptionRegistry {
   /** Adds a listener; creates the entry (and so the wire subscription) if needed. */
   add(name: string, spec: SubscribeSpec, listener: TopicListener): TopicEntry {
     let entry = this.byName.get(name);
+    let previousIO: Promise<void> | undefined;
+    if (entry?.ending) {
+      previousIO = entry.cursorIO;
+      entry.positionGen++;
+      this.byName.delete(name);
+      this.draining.add(entry);
+      entry = undefined;
+      if (this.draining.size > 1024) {
+        const oldest = this.draining.values().next().value!;
+        this.fail(oldest, new RealtimeError(Code.QueueFull, { topic: oldest.name, local: true, message: 'too many draining subscription generations; resume from the last consumed cursor' }));
+      }
+    }
     if (entry) {
-      if (entry.ending) throw new RealtimeError(Code.Aborted, { topic: name, local: true, message: 'subscription is draining' });
       entry.listeners.add(listener);
       if (entry.wire !== 'idle' && !covers(entry.wireTypes, entry.wantedTypes())) {
         // The newcomer needs types the wire subscription filters out.
@@ -412,7 +427,7 @@ export class SubscriptionRegistry {
       return entry;
     }
     this.opts.cursorStore.retain?.(name);
-    entry = new TopicEntry(name, spec, this.opts.cursorStore, this.opts.logger);
+    entry = new TopicEntry(name, spec, this.opts.cursorStore, this.opts.logger, previousIO);
     entry.listeners.add(listener);
     this.byName.set(name, entry);
     this.opts.onChange();
@@ -427,7 +442,7 @@ export class SubscriptionRegistry {
     setTimeout(() => {
       if (entry.listeners.size > 0 || entry.removed) return;
       this.drop(entry);
-      if (entry.wire !== 'idle') this.unsubscribes.push(entry);
+      if (!entry.ending && entry.wire !== 'idle') this.unsubscribes.push(entry);
       this.opts.onChange();
     }, 0);
   }
@@ -533,7 +548,7 @@ export class SubscriptionRegistry {
       const gen = entry.positionGen;
       if (!this.run(entry, async () => {
         if (entry.removed || entry.listeners.size === 0) return;
-        this.opts.observe?.(delivered);
+        if (this.byName.get(entry.name) === entry) this.opts.observe?.(delivered);
         await Promise.all([...entry.listeners].filter((l) => accepts(l.types, delivery)).map((l) => l.onEvent(delivered)));
         if (numbered && delivery === DeliveryClass.Durable) await this.processed(entry, c, gen);
       }, 1, eventBytes(retained))) break;
@@ -616,7 +631,7 @@ export class SubscriptionRegistry {
       entry.positionGen++;
       entry.received = undefined;
       entry.stored = undefined;
-      void Promise.resolve(this.opts.cursorStore.delete?.(entry.name)).catch(() => {});
+      void this.cursorWrite(entry, entry.positionGen, () => this.opts.cursorStore.delete?.(entry.name)).catch(() => {});
       entry.wire = 'idle';
       return true;
     }
@@ -651,7 +666,7 @@ export class SubscriptionRegistry {
 
   /** Ends every entry (client closed). */
   close(err: RealtimeError): void {
-    for (const entry of [...this.byName.values()]) {
+    for (const entry of [...this.byName.values(), ...this.draining]) {
       this.terminate(entry, (l) => l.onEnded(err));
     }
     this.unsubscribes = [];
@@ -661,7 +676,7 @@ export class SubscriptionRegistry {
   takeCursorHints(): TopicCursor[] {
     const out: TopicCursor[] = [];
     for (const e of this.byName.values()) {
-      if (e.wire !== 'active' || e.topicId === undefined || !e.processed) continue;
+      if (e.ending || e.wire !== 'active' || e.topicId === undefined || !e.processed) continue;
       if ((e.isState && e.allowed.length === 0) || sameCursor(e.processed, e.hinted)) continue;
       e.hinted = e.processed;
       out.push({ topicId: e.topicId, cursor: e.processed });
@@ -795,7 +810,7 @@ export class SubscriptionRegistry {
       this.pendingValueChanges.clear();
       const notified = new Set<() => void>();
       for (const [entry, terminalListeners] of entries) {
-        this.opts.valuesChanged?.(entry.name);
+        if (!this.byName.has(entry.name) || this.byName.get(entry.name) === entry) this.opts.valuesChanged?.(entry.name);
         for (const listener of terminalListeners ?? [...entry.listeners]) {
           if (!terminalListeners && !entry.listeners.has(listener)) continue;
           const refresh = listener.onValuesChanged;
@@ -837,6 +852,7 @@ export class SubscriptionRegistry {
 
   private drop(entry: TopicEntry, terminalListeners?: readonly TopicListener[]): void {
     entry.removed = true;
+    this.draining.delete(entry);
     entry.positionGen++;
     this.clearSnapshot(entry);
     for (const work of entry.work) this.releaseWork(entry, work);
@@ -861,9 +877,10 @@ export class SubscriptionRegistry {
   private forgetCursor(entry: TopicEntry): void {
     entry.processed = undefined;
     entry.hinted = undefined;
+    const gen = entry.positionGen;
     this.run(entry, async () => {
       try {
-        await this.opts.cursorStore.delete?.(entry.name);
+        await this.cursorWrite(entry, gen, () => this.opts.cursorStore.delete?.(entry.name));
       } catch (err) {
         this.opts.logger.warn('cursor store delete failed', { topic: entry.name, err });
       }
@@ -871,14 +888,22 @@ export class SubscriptionRegistry {
   }
 
   private async processed(entry: TopicEntry, c: Cursor, gen: number): Promise<void> {
-    if (gen !== entry.positionGen) return; // the position was replaced since
+    if (entry.removed || gen !== entry.positionGen) return; // the position was replaced since
     entry.processed = c;
     if (entry.isState && entry.allowed.length === 0) return; // a state topic on a node before mixed delivery support: snapshots resume it
     try {
-      await this.opts.cursorStore.set(entry.name, c);
+      await this.cursorWrite(entry, gen, () => this.opts.cursorStore.set(entry.name, c));
     } catch (err) {
       this.opts.logger.warn('cursor store set failed', { topic: entry.name, err });
     }
+  }
+
+  private cursorWrite(entry: TopicEntry, gen: number, write: () => void | Promise<void>): Promise<void> {
+    const work = entry.cursorIO.then(() => {
+      if (!entry.removed && gen === entry.positionGen && this.byName.get(entry.name) === entry) return write();
+    });
+    entry.cursorIO = work.catch(() => {});
+    return work;
   }
 
   /** Runs `fn` for every listener, in the entry's order. */
@@ -941,7 +966,7 @@ export class SubscriptionRegistry {
 
   private overflow(entry: TopicEntry): void {
     this.fail(entry, new RealtimeError(Code.QueueFull, { topic: entry.name, local: true, message: 'inbound resource budget exceeded; resubscribe from the last processed cursor or an explicit start' }));
-    if (entry.wire !== 'idle') this.unsubscribes.push(entry);
+    if (!entry.ending && entry.wire !== 'idle') this.unsubscribes.push(entry);
     this.opts.onChange();
   }
 
@@ -956,7 +981,7 @@ export class SubscriptionRegistry {
         while (!this.fits(entry, count, bytes, snapshot)) {
           let victim = entry;
           for (const candidate of this.byName.values()) {
-            if (candidate.work.some((work) => work.count > 0) &&
+            if (!candidate.ending && candidate.work.some((work) => work.count > 0) &&
                 Math.max(candidate.queuedCount / limit.perTopicCount, candidate.queuedBytes / limit.perTopicBytes) >
                 Math.max(victim.queuedCount / limit.perTopicCount, victim.queuedBytes / limit.perTopicBytes)) victim = candidate;
           }
