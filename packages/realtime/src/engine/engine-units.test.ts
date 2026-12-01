@@ -745,6 +745,48 @@ describe('SubscriptionRegistry', () => {
     await e.chain;
   });
 
+  it('isolates a healthy topic from a slow topic backlog', async () => {
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const slow = listener(), fast = listener();
+    slow.l.onEvent = () => gate;
+    const a = r.add('chat/a', spec, slow.l), b = r.add('chat/b', spec, fast.l);
+    const frame = (id: bigint, n: number) => ({ topicId: id, delivery: DeliveryClass.Durable, replayed: false, events: [event(id, 1n, BigInt(n), 'x')] });
+    for (let n = 1; n <= 4095; n++) r.onDeliver(a, frame(1n, n));
+    r.onDeliver(b, frame(2n, 1)); r.onDeliver(b, frame(2n, 2));
+    await b.chain;
+    expect(fast.calls).toEqual(['event:1', 'event:2']);
+    r.onDeliver(a, frame(1n, 4096)); r.onDeliver(a, frame(1n, 4097));
+    expect(slow.calls).toContain('failed:QueueFull');
+    expect(r.get('chat/b')).toBe(b);
+    release();
+    await a.chain;
+  });
+
+  it('drains accepted events before server termination', async () => {
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    const { l, calls } = listener();
+    const e = r.add('chat/drain', spec, l);
+    r.onDeliver(e, { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, 1n, 'one'), event(1n, 1n, 2n, 'two'), event(1n, 1n, 3n, 'three')] });
+    r.onSubEnded(e, Code.Forbidden, 'ended');
+    await e.chain;
+    expect(calls).toEqual(['event:1', 'event:2', 'event:3', 'ended:Forbidden']);
+    expect(e.processed).toEqual({ epoch: 1n, seq: 3n });
+  });
+
+  it('applies large presence snapshot chunks without consuming ordinary queue slots', async () => {
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    const { l, calls } = listener();
+    const e = r.add('$presence/chat', spec, l);
+    for (let chunk = 0; chunk < 5; chunk++) r.onSnapshot(e, { topicId: 1n, snapshotId: 1n, chunk, lastChunk: chunk === 4,
+      events: Array.from({ length: 1000 }, (_, i) => event(1n, 1n, 0n, 'x', { delivery: DeliveryClass.LastValue, key: String(chunk * 1000 + i) })) });
+    await e.chain;
+    expect(calls).toEqual(['snapshot:5000']);
+    expect(r.currentValues(e)).toHaveLength(5000);
+    expect(r.inboundCount).toBe(0);
+  });
+
   it('runs callbacks in order and dedups by cursor across epochs', async () => {
     const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
     const { l, calls } = listener();

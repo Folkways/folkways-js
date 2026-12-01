@@ -85,6 +85,8 @@ export interface RealtimeOptions {
   offlineQueue?: { maxSize?: number } | false;
   /** Total queued, retrying and in-flight publishes. Defaults: 1,000 and 16 MiB estimated retained bytes. Acknowledged publishes reject with QueueFull; signals may be dropped. */
   pendingPublishes?: { maxCount?: number; maxBytes?: number };
+  /** Local queue and current-state limits. Increase state limits for large presence or KV views. */
+  inbound?: { perTopicCount?: number; perTopicBytes?: number; maxCount?: number; maxBytes?: number; stateCount?: number; stateBytes?: number };
   /**
    * The local store: cursors and, with a persistent adapter, an outbox
    * that lets sends survive reloads and short outages and a cache of recent
@@ -224,6 +226,14 @@ export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
     offlineQueueMax: o.offlineQueue === false ? 0 : positive(o.offlineQueue?.maxSize, 1_000, 'offlineQueue.maxSize'),
     pendingPublishMax: budget(o.pendingPublishes?.maxCount, 1_000, 'pendingPublishes.maxCount'),
     pendingPublishBytes: budget(o.pendingPublishes?.maxBytes, 16 * 1024 * 1024, 'pendingPublishes.maxBytes'),
+    inbound: {
+      perTopicCount: budget(o.inbound?.perTopicCount, 4096, 'inbound.perTopicCount'),
+      perTopicBytes: budget(o.inbound?.perTopicBytes, 16 * 1024 * 1024, 'inbound.perTopicBytes'),
+      maxCount: budget(o.inbound?.maxCount, 65536, 'inbound.maxCount'),
+      maxBytes: budget(o.inbound?.maxBytes, 128 * 1024 * 1024, 'inbound.maxBytes'),
+      stateCount: budget(o.inbound?.stateCount, 65536, 'inbound.stateCount'),
+      stateBytes: budget(o.inbound?.stateBytes, 64 * 1024 * 1024, 'inbound.stateBytes'),
+    },
     store: o.store ?? memoryStore(),
     outboxMaxAgeMs: positive(o.outbox?.maxAgeMs, 600_000, 'outbox.maxAgeMs'),
     cipher: o.cipher,

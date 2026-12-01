@@ -72,6 +72,7 @@ export interface EngineConfig {
   pendingPublishMax?: number;
   pendingPublishBytes?: number;
   signalTtlMs?: number;
+  inbound?: import('./subscriptions').InboundLimits;
   /** The local store port (memory unless an adapter is given). */
   store: Store;
   /** Outbox entries older than this are never resent (the node's idempotency window). */
@@ -178,6 +179,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.registry = new SubscriptionRegistry({
       cursorStore: this.store.cursors(),
       signalTtlMs: cfg.signalTtlMs,
+      inbound: cfg.inbound,
       logger: cfg.logger,
       onChange: () => this.session?.syncSubscriptions(),
       observe: (d) => this.emit('delivered', d),
