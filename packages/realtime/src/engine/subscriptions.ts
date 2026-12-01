@@ -198,6 +198,8 @@ export class TopicEntry {
   running = false;
   snapshotCount = 0;
   snapshotBytes = 0;
+  stateCount = 0;
+  stateBytes = 0;
   cursorRecovered = false;
   /** Scratch state owned by the poll session. */
   poll = { emptyState: false, snapshotNext: false };
@@ -353,6 +355,9 @@ export class SubscriptionRegistry {
   private snapshotBytes = 0;
   private stateCount = 0;
   private stateBytes = 0;
+  // Sum of max(committed, staged) per topic: reserve growth without charging replacements twice.
+  private reservedCount = 0;
+  private reservedBytes = 0;
   private readonly limits: InboundLimits;
 
   get retainedStateBytes(): number { return this.stateBytes; }
@@ -572,9 +577,13 @@ export class SubscriptionRegistry {
       const delivery = entry.deliveryOf(event);
       const signalExpiresAt = this.signalDeadline(event, delivery, receivedAt, s.signalClock);
       const bytes = eventBytes(event);
-      if (this.stateCount + this.snapshotCount + 1 > this.limits.stateCount || this.stateBytes + this.snapshotBytes + bytes > this.limits.stateBytes) {
+      const countGrowth = Math.max(entry.stateCount, entry.snapshotCount + 1) - Math.max(entry.stateCount, entry.snapshotCount);
+      const byteGrowth = Math.max(entry.stateBytes, entry.snapshotBytes + bytes) - Math.max(entry.stateBytes, entry.snapshotBytes);
+      if (this.snapshotCount + 1 > this.limits.stateCount || this.snapshotBytes + bytes > this.limits.stateBytes ||
+          this.reservedCount + countGrowth > this.limits.stateCount || this.reservedBytes + byteGrowth > this.limits.stateBytes) {
         this.overflow(entry); return;
       }
+      this.reservedCount += countGrowth; this.reservedBytes += byteGrowth;
       this.snapshotCount++; entry.snapshotCount++;
       this.snapshotBytes += bytes; entry.snapshotBytes += bytes;
       snapshot.delivered.push({ topic: entry.name, event, delivery, replayed: false, fromSnapshot: true, signalExpiresAt, receivedAt });
@@ -586,7 +595,7 @@ export class SubscriptionRegistry {
     const top = snapshot.top;
     const bytes = entry.snapshotBytes;
     this.clearSnapshot(entry);
-    this.clearValues(entry.kv);
+    this.clearValues(entry, entry.kv);
     this.clearSignals(entry);
     if (entry.isStateOnly) {
       entry.positionGen++;
@@ -718,14 +727,12 @@ export class SubscriptionRegistry {
     const previous = maps?.get(name)?.get(valueKey);
     const retain = !!maps && !event.tombstone && (signalExpiresAt === undefined || signalExpiresAt > observedAt);
     if (maps) {
-      const count = this.stateCount + Number(retain) - Number(!!previous);
-      const bytes = this.stateBytes + (retain ? eventBytes(event) : 0) - (previous ? eventBytes(previous.event) : 0);
-      if (count + this.snapshotCount > this.limits.stateCount || bytes + this.snapshotBytes > this.limits.stateBytes) {
+      const count = Number(retain) - Number(!!previous);
+      const bytes = (retain ? eventBytes(event) : 0) - (previous ? eventBytes(previous.event) : 0);
+      if (!this.changeState(entry, count, bytes)) {
         this.overflow(entry);
         return false;
       }
-      this.stateCount = count;
-      this.stateBytes = bytes;
     }
     entry.storeValue(event, delivery, now, cached, signalExpiresAt);
     // Refresh current state independently of application callback completion.
@@ -764,14 +771,30 @@ export class SubscriptionRegistry {
     const keys = this.expiryKeys.get(entry);
     if (keys) for (const key of keys.values()) this.expiry.delete(key);
     this.expiryKeys.delete(entry);
-    this.clearValues(entry.signals);
+    this.clearValues(entry, entry.signals);
   }
 
-  private clearValues(maps: ValueMaps): void {
+  private changeState(entry: TopicEntry, count: number, bytes: number): boolean {
+    const nextCount = entry.stateCount + count;
+    const nextBytes = entry.stateBytes + bytes;
+    const reservedCount = this.reservedCount + Math.max(nextCount, entry.snapshotCount) - Math.max(entry.stateCount, entry.snapshotCount);
+    const reservedBytes = this.reservedBytes + Math.max(nextBytes, entry.snapshotBytes) - Math.max(entry.stateBytes, entry.snapshotBytes);
+    if (reservedCount > this.limits.stateCount || reservedBytes > this.limits.stateBytes) return false;
+    this.reservedCount = reservedCount;
+    this.reservedBytes = reservedBytes;
+    this.stateCount += count;
+    this.stateBytes += bytes;
+    entry.stateCount = nextCount;
+    entry.stateBytes = nextBytes;
+    return true;
+  }
+
+  private clearValues(entry: TopicEntry, maps: ValueMaps): void {
+    let count = 0, bytes = 0;
     for (const values of maps.values()) for (const v of values.values()) {
-      this.stateCount--;
-      this.stateBytes -= eventBytes(v.event);
+      count++; bytes += eventBytes(v.event);
     }
+    this.changeState(entry, -count, -bytes);
     maps.clear();
   }
 
@@ -784,8 +807,7 @@ export class SubscriptionRegistry {
       const values = entry.signals.get(name);
       const value = values?.get(publisher);
       if (value && values?.delete(publisher)) {
-        this.stateCount--;
-        this.stateBytes -= eventBytes(value.event);
+        this.changeState(entry, -1, -eventBytes(value.event));
         changed.add(entry);
       }
       if (values?.size === 0) entry.signals.delete(name);
@@ -854,7 +876,7 @@ export class SubscriptionRegistry {
     this.clearSnapshot(entry);
     for (const work of entry.work) this.releaseWork(entry, work);
     entry.work.length = 0;
-    this.clearValues(entry.kv);
+    this.clearValues(entry, entry.kv);
     this.clearSignals(entry);
     // Keep the final invalidation until the next microtask even after listeners detach.
     this.queueValuesChanged(entry, terminalListeners);
@@ -927,6 +949,8 @@ export class SubscriptionRegistry {
   }
 
   private clearSnapshot(entry: TopicEntry): void {
+    this.reservedCount -= Math.max(0, entry.snapshotCount - entry.stateCount);
+    this.reservedBytes -= Math.max(0, entry.snapshotBytes - entry.stateBytes);
     this.snapshotCount -= entry.snapshotCount;
     this.snapshotBytes -= entry.snapshotBytes;
     entry.snapshotCount = entry.snapshotBytes = 0;
@@ -943,7 +967,7 @@ export class SubscriptionRegistry {
     if (entry.removed || entry.ending) return;
     entry.ending = true;
     this.clearSnapshot(entry);
-    this.clearValues(entry.kv);
+    this.clearValues(entry, entry.kv);
     this.clearSignals(entry);
     this.queueValuesChanged(entry);
     if (entry.topicId !== undefined && this.byId.get(entry.topicId) === entry) this.byId.delete(entry.topicId);
