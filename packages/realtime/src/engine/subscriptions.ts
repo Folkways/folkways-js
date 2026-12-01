@@ -37,9 +37,9 @@ export interface InboundLimits {
   stateBytes: number;
 }
 export const DEFAULT_INBOUND_LIMITS: InboundLimits = {
-  perTopicCount: 4096, perTopicBytes: 16 * MIB,
-  maxCount: 65536, maxBytes: 128 * MIB,
-  stateCount: 65536, stateBytes: 64 * MIB,
+  perTopicCount: 4096, perTopicBytes: 4 * MIB,
+  maxCount: 65536, maxBytes: 32 * MIB,
+  stateCount: 65536, stateBytes: 32 * MIB,
 };
 function eventBytes(event: WireEvent): number {
   let bytes = event.payload.byteLength + 128 + 2 * ((event.name?.length ?? 0) + (event.key?.length ?? 0) + event.publisher.length);
@@ -191,7 +191,7 @@ export class TopicEntry {
   readonly kv: ValueMaps = new Map();
   /** Latest signal per sender: event name → publisher → value. */
   readonly signals: ValueMaps = new Map();
-  snapshotBuf?: { id: bigint; top?: Cursor; delivered: DeliveredEvent[] };
+  snapshotBuf?: { id: bigint; top?: Cursor; delivered: (DeliveredEvent & { receivedAt: number })[] };
   chain: Promise<void> = Promise.resolve();
   cursorIO: Promise<void> = Promise.resolve();
   readonly work: CallbackWork[] = [];
@@ -560,14 +560,8 @@ export class SubscriptionRegistry {
     if (entry.removed || entry.ending) return;
     if (!entry.snapshotBuf || entry.snapshotBuf.id !== s.snapshotId || s.chunk === 0) {
       this.clearSnapshot(entry);
-      this.clearValues(entry.kv);
-      this.clearSignals(entry);
-      if (entry.isStateOnly) {
-        entry.positionGen++;
-        entry.stateLatest = entry.ackStateLatest;
-      }
+      // Stage compacted events, never publish partial maps to the view.
       entry.snapshotBuf = { id: s.snapshotId, top: s.fence, delivered: [] };
-      this.queueValuesChanged(entry);
     }
     const snapshot = entry.snapshotBuf;
     const now = this.now();
@@ -577,25 +571,32 @@ export class SubscriptionRegistry {
       const event = retainedEvent(incoming);
       const delivery = entry.deliveryOf(event);
       const signalExpiresAt = this.signalDeadline(event, delivery, receivedAt, s.signalClock);
-      if (!this.storeValue(entry, event, delivery, receivedAt, false, now, signalExpiresAt)) return;
-      if (!event.tombstone && (signalExpiresAt === undefined || signalExpiresAt > now)) {
-        const bytes = eventBytes(event);
-        if (this.snapshotCount + 1 > this.limits.stateCount || this.snapshotBytes + bytes > this.limits.stateBytes) {
-          this.overflow(entry); return;
-        }
-        this.snapshotCount++; entry.snapshotCount++;
-        this.snapshotBytes += bytes; entry.snapshotBytes += bytes;
-        snapshot.delivered.push({ topic: entry.name, event, delivery, replayed: false, fromSnapshot: true, signalExpiresAt });
+      const bytes = eventBytes(event);
+      if (this.stateCount + this.snapshotCount + 1 > this.limits.stateCount || this.stateBytes + this.snapshotBytes + bytes > this.limits.stateBytes) {
+        this.overflow(entry); return;
       }
+      this.snapshotCount++; entry.snapshotCount++;
+      this.snapshotBytes += bytes; entry.snapshotBytes += bytes;
+      snapshot.delivered.push({ topic: entry.name, event, delivery, replayed: false, fromSnapshot: true, signalExpiresAt, receivedAt });
       if (event.seq !== 0n && (!snapshot.top || (event.epoch === snapshot.top.epoch && event.seq > snapshot.top.seq))) {
         snapshot.top = { epoch: event.epoch, seq: event.seq };
       }
     }
     if (!s.lastChunk) return;
     const top = snapshot.top;
-    const delivered = this.freshSnapshot(snapshot.delivered);
     const bytes = entry.snapshotBytes;
     this.clearSnapshot(entry);
+    this.clearValues(entry.kv);
+    this.clearSignals(entry);
+    if (entry.isStateOnly) {
+      entry.positionGen++;
+      entry.stateLatest = entry.ackStateLatest;
+    }
+    for (const d of snapshot.delivered) {
+      if (!this.storeValue(entry, d.event, d.delivery, d.receivedAt, false, now, d.signalExpiresAt)) return;
+    }
+    const delivered = this.freshSnapshot(snapshot.delivered).filter((d) => !d.event.tombstone);
+    this.queueValuesChanged(entry);
     if (entry.isStateOnly) {
       entry.received = top;
       entry.stored = undefined;
@@ -652,12 +653,8 @@ export class SubscriptionRegistry {
       const wasActive = entry.wire === 'active';
       entry.wire = 'idle';
       entry.retype = false;
-      if (entry.snapshotBuf) {
-        this.clearValues(entry.kv);
-        this.clearSignals(entry);
-        entry.stateLatest = undefined;
-        this.queueValuesChanged(entry);
-      }
+      // The committed maps are untouched by a partial snapshot.
+      if (entry.snapshotBuf) entry.stateLatest = undefined;
       this.clearSnapshot(entry);
       entry.topicId = undefined;
       if (wasActive) this.each(entry, (l) => l.onResync());
@@ -723,7 +720,7 @@ export class SubscriptionRegistry {
     if (maps) {
       const count = this.stateCount + Number(retain) - Number(!!previous);
       const bytes = this.stateBytes + (retain ? eventBytes(event) : 0) - (previous ? eventBytes(previous.event) : 0);
-      if (count > this.limits.stateCount || bytes > this.limits.stateBytes) {
+      if (count + this.snapshotCount > this.limits.stateCount || bytes + this.snapshotBytes > this.limits.stateBytes) {
         this.overflow(entry);
         return false;
       }
