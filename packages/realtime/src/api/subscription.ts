@@ -108,8 +108,8 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     finally { this.inboxes.delete(inbox); inbox.close(); }
   }
 
-  private closeInboxes(error?: Error, drain = false): void {
-    for (const inbox of this.inboxes) inbox.close(error, drain);
+  private closeInboxes(error?: Error): void {
+    for (const inbox of this.inboxes) inbox.close(error);
     this.inboxes.clear();
   }
 

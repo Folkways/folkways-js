@@ -133,7 +133,7 @@ interface Decision {
 export class Engine extends Emitter<EngineEvents> implements SessionHost {
   readonly registry: SubscriptionRegistry;
   /** Shared client-wide budget for public async iterators. */
-  readonly iteratorBudget = { bytes: 0, count: 0, owners: 0 };
+  readonly iteratorBudget: import('../api/inbox').IteratorBudget = { bytes: 0, count: 0, owners: new Set() };
   readonly publishes: PublishQueue;
   readonly tokens: TokenManager;
   /** The local store, under the current segment/identity scope. */
@@ -355,6 +355,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     if (this.tokens.isRevoked(token) || (this.revocationBlocked && token === this.tokens.current)) {
       throw this.fatalError?.code === Code.AuthRevoked ? this.fatalError : new RealtimeError(Code.AuthRevoked);
     }
+    if (this.changingIdentity) throw localError(Code.IdentityChanged, 'identity changing');
     const claims = peekJwt(token);
     const info = this.sessionInfo;
     const segment = info?.segmentId ?? peekJwt(this.tokens.current ?? '').seg;
@@ -387,21 +388,28 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.log.info('identity changed; reconnecting');
     const err = localError(Code.IdentityChanged, 'the token is for another identity');
     this.changingIdentity = true;
-    this.publishes.rejectAll(err);
-    this.registry.close(err);
-    this.registry.resetCache();
-    this.restoredScopes.clear();
-    this.emit('viewReset', false);
-    // One user never sees another's cache on a shared device.
-    const old = this.store.prefix;
-    this.store.unsetScope();
-    await this.store.wipe(old);
-    this.scopeFromToken(token);
-    if (this.session && this.stateValue === 'connected') {
-      this.switching = true;
-      this.session.close(Code.Ok, 'identity changed');
+    try {
+      this.publishes.rejectAll(err);
+      this.registry.close(err);
+      this.registry.resetCache();
+      this.restoredScopes.clear();
+      this.emit('viewReset', false);
+      // One user never sees another's cache on a shared device.
+      const old = this.store.prefix;
+      this.store.unsetScope();
+      await this.store.wipe(old);
+      if (this.closedForGood) throw localError(Code.ClientClosed, 'client closed');
+      this.scopeFromToken(token);
+      if (this.session && this.stateValue === 'connected') {
+        this.switching = true;
+        this.session.close(Code.Ok, 'identity changed');
+      }
+    } catch (cause) {
+      this.fail(localError(Code.IdentityChanged, 'identity transition failed'));
+      throw cause;
+    } finally {
+      this.changingIdentity = false;
     }
-    this.changingIdentity = false;
     this.emit('identityChanged', previous, claims.sub);
   }
 

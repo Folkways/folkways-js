@@ -2,7 +2,7 @@ import { Code } from '../shared/codes';
 import { RealtimeError } from '../shared/errors';
 
 /** Each iterator owns its own bounded queue; a stalled pull cannot block callbacks. */
-export interface IteratorBudget { bytes: number; count: number; owners: number; }
+export interface IteratorBudget { bytes: number; count: number; owners: Set<AsyncInbox<unknown>>; }
 
 export class AsyncInbox<M> {
   private readonly queue: { message: M; bytes: number }[] = [];
@@ -10,18 +10,25 @@ export class AsyncInbox<M> {
   private wake?: () => void;
   private closed = false;
   private error?: Error;
-  private released = false;
+
 
   constructor(private readonly budget: IteratorBudget) {
-    if (budget.owners >= 1024) throw new RealtimeError(Code.QueueFull, { local: true, message: 'client iterator limit exceeded' });
-    budget.owners++;
+    if (budget.owners.size >= 1024) throw new RealtimeError(Code.QueueFull, { local: true, message: 'client iterator limit exceeded' });
+    budget.owners.add(this);
   }
 
   offer(message: M, bytes: number): boolean {
     if (this.closed) return false;
-    if (this.queue.length >= 256 || this.bytes + bytes > 2 * 1024 * 1024 || this.budget.count >= 8192 || this.budget.bytes + bytes > 8 * 1024 * 1024) {
-      this.close(new RealtimeError(Code.QueueFull, { local: true, message: 'iterator backlog exceeded; resume using an explicit cursor' }));
-      return false;
+    if (this.queue.length >= 256 || this.bytes + bytes > 2 * 1024 * 1024) return this.overflow();
+    const budget = this.budget;
+    while (budget.count >= 8192 || budget.bytes + bytes > 8 * 1024 * 1024) {
+      const bytePressure = budget.bytes + bytes > 8 * 1024 * 1024;
+      let victim: AsyncInbox<unknown> = this;
+      for (const candidate of budget.owners) {
+        if (bytePressure ? candidate.bytes > victim.bytes : candidate.queue.length > victim.queue.length) victim = candidate;
+      }
+      if (victim === this) return this.overflow();
+      victim.overflow();
     }
     this.queue.push({ message, bytes });
     this.bytes += bytes;
@@ -31,16 +38,18 @@ export class AsyncInbox<M> {
     return true;
   }
 
-  close(error?: Error, drain = false): void {
-    if (this.closed && drain) return;
+  private overflow(): false {
+    this.close(new RealtimeError(Code.QueueFull, { local: true, message: 'iterator backlog exceeded; resume using an explicit cursor' }));
+    return false;
+  }
+
+  close(error?: Error): void {
     this.closed = true;
     this.error ??= error;
-    if (!drain) {
-      this.budget.count -= this.queue.length;
-      this.budget.bytes -= this.bytes;
-      this.queue.length = 0; this.bytes = 0;
-    }
-    if (!this.queue.length && !this.released) { this.released = true; this.budget.owners--; }
+    this.budget.count -= this.queue.length;
+    this.budget.bytes -= this.bytes;
+    this.queue.length = 0; this.bytes = 0;
+    this.budget.owners.delete(this);
     this.wake?.();
   }
 
