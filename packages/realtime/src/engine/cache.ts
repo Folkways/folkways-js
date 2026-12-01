@@ -74,6 +74,9 @@ export class MessageCache {
   private flushing?: Promise<void>;
   private readonly evicted = new Set<string>();
   private pruneUnknown = false;
+  private readonly persisted = new Map<string, [number, number]>();
+  private diskBytes = 0;
+  private indexed = false;
   private generation = 0;
 
   get size(): number { return this.topics.size; }
@@ -85,6 +88,7 @@ export class MessageCache {
     this.flushTimer = undefined;
     this.messages.clear(); this.values.clear(); this.sizes.clear(); this.valueSizes.clear();
     this.topics.clear(); this.dirty.clear(); this.evicted.clear(); this.pruneUnknown = false; this.total = 0;
+    this.persisted.clear(); this.diskBytes = 0; this.indexed = false;
   }
 
   constructor(
@@ -159,23 +163,22 @@ export class MessageCache {
   private async flushWork(gen: number): Promise<void> {
     try {
       const prefix = await this.store.scope();
-      if (gen !== this.generation) return;
+      if (gen !== this.generation || prefix !== this.store.prefix) return;
+      if (!this.indexed) await this.indexDisk(prefix, gen);
+      if (gen !== this.generation || prefix !== this.store.prefix) return;
       const work = [...this.dirty];
       this.dirty.clear();
       const evicted = [...this.evicted]; this.evicted.clear();
       const pruneUnknown = this.pruneUnknown; this.pruneUnknown = false;
       if (pruneUnknown) {
-        for (const family of [KEYS.messages, KEYS.values]) {
-          for (const key of await this.store.store.keys(prefix + family)) {
-            if (gen !== this.generation || prefix !== this.store.prefix) return;
-            const topic = decodeURIComponent(key.slice(prefix.length + family.length));
-            if (!this.topics.has(topic)) await this.store.store.delete(key);
-          }
+        for (const topic of this.persisted.keys()) {
+          if (gen !== this.generation || prefix !== this.store.prefix) return;
+          if (!this.topics.has(topic)) await this.deleteTopic(prefix, gen, topic);
         }
       }
       for (const topic of evicted) {
         if (gen !== this.generation || prefix !== this.store.prefix) return;
-        if (!this.topics.has(topic)) await this.deleteTopic(prefix, topic);
+        if (!this.topics.has(topic)) await this.deleteTopic(prefix, gen, topic);
       }
       for (const [topic, kinds] of work) {
         if (gen !== this.generation || prefix !== this.store.prefix) break;
@@ -186,36 +189,55 @@ export class MessageCache {
           if (kinds.has('v')) await this.write(prefix, gen, KEYS.values, topic, (this.values.get(topic) ?? []).map((x) => ({ e: encodeEvent(x.event), d: x.delivery })));
         } catch (err) { this.log.warn('cache write failed', { topic, err }); }
       }
-      // Reconcile older persisted entries too: the adapter may survive many SDK instances.
+      // Eviction uses serialized lengths, never reads persisted values on the flush path.
       if (gen === this.generation && prefix === this.store.prefix) await this.pruneDisk(prefix, gen);
     } catch (err) { this.log.warn('cache flush failed', { err }); }
   }
 
-  private async deleteTopic(prefix: string, topic: string): Promise<void> {
-    const key = encodeURIComponent(topic);
-    await this.store.store.delete(prefix + KEYS.messages + key);
-    await this.store.store.delete(prefix + KEYS.values + key);
+  private current(prefix: string, gen: number): boolean {
+    return gen === this.generation && prefix === this.store.prefix;
+  }
+
+  private account(topic: string, family: string, size: number): void {
+    const sizes = this.persisted.get(topic) ?? [0, 0];
+    const i = family === KEYS.messages ? 0 : 1;
+    this.diskBytes += size - sizes[i]!;
+    sizes[i] = size;
+    if (sizes[0] || sizes[1]) this.persisted.set(topic, sizes);
+    else this.persisted.delete(topic);
+  }
+
+  private async deleteTopic(prefix: string, gen: number, topic: string): Promise<void> {
+    for (const family of [KEYS.messages, KEYS.values]) {
+      if (!this.current(prefix, gen)) return;
+      await this.store.store.delete(prefix + family + encodeURIComponent(topic));
+      if (this.current(prefix, gen)) this.account(topic, family, 0);
+    }
+  }
+
+  /** Reconcile once per identity scope, bounding the index while reading legacy keys. */
+  private async indexDisk(prefix: string, gen: number): Promise<void> {
+    for (const family of [KEYS.messages, KEYS.values]) {
+      for (const key of await this.store.store.keys(prefix + family)) {
+        if (!this.current(prefix, gen)) return;
+        const topic = decodeURIComponent(key.slice(prefix.length + family.length));
+        const value = await this.store.store.get(key);
+        if (!this.current(prefix, gen)) return;
+        this.account(topic, family, value?.length ?? 0);
+        await this.pruneDisk(prefix, gen);
+      }
+    }
+    if (this.current(prefix, gen)) this.indexed = true;
   }
 
   private async pruneDisk(prefix: string, gen: number): Promise<void> {
-    const sizes = new Map<string, number>();
-    let total = 0;
-    for (const family of [KEYS.messages, KEYS.values]) {
-      for (const key of await this.store.store.keys(prefix + family)) {
-        if (gen !== this.generation || prefix !== this.store.prefix) return;
-        const topic = decodeURIComponent(key.slice(prefix.length + family.length));
-        const size = (await this.store.store.get(key))?.length ?? 0;
-        sizes.set(topic, (sizes.get(topic) ?? 0) + size);
-        total += size;
+    while (this.diskBytes > this.limits.maxBytes * 2 || this.persisted.size > 256) {
+      if (!this.current(prefix, gen)) return;
+      let victim = this.persisted.keys().next().value as string;
+      for (const topic of this.persisted.keys()) {
+        if (!this.topics.has(topic)) { victim = topic; break; }
       }
-    }
-    // Prefer resident topics. The stored representation includes encoding overhead.
-    const oldest = [...sizes.keys()].filter((t) => !this.topics.has(t)).concat([...this.topics.keys()].filter((t) => sizes.has(t)));
-    for (const topic of oldest) {
-      if (total <= this.limits.maxBytes * 2 && sizes.size <= 256) break;
-      if (gen !== this.generation || prefix !== this.store.prefix) return;
-      await this.deleteTopic(prefix, topic);
-      total -= sizes.get(topic)!; sizes.delete(topic);
+      await this.deleteTopic(prefix, gen, victim);
     }
   }
 
@@ -276,5 +298,6 @@ export class MessageCache {
     if (this.cipher) v = await this.cipher.encrypt(v);
     if (gen !== this.generation || prefix !== this.store.prefix) return;
     await this.store.store.set(prefix + family + encodeURIComponent(topic), v);
+    if (this.current(prefix, gen)) this.account(topic, family, v.length);
   }
 }

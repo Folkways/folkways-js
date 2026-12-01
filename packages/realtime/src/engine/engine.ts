@@ -325,7 +325,12 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.emit('viewReset', true);
     this.setState('closed');
     this.rejectWaiters(err);
-    if (this.store.prefix !== undefined) await this.registry.flushCache();
+    if (this.store.prefix !== undefined) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([this.registry.flushCache(), new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_000); })]);
+      } finally { clearTimeout(timer); }
+    }
     this.registry.resetCache();
     if (opts.clear) await this.store.wipe();
     await this.loop;
