@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { Code, type Message, Realtime, type RealtimeOptions, type Store } from '../src';
+import { AsyncInbox, type IteratorBudget } from '../src/api/inbox';
 import { DeliveryClass } from '../src/transport/wire/model';
 import { FakeStreamTransport, until } from './support/fake-transport';
 import { event } from './support/server-codec';
@@ -147,5 +148,82 @@ describe('PR 26 acceptance (handover)', () => {
     expect(notified - before).toBeGreaterThan(0);
     expect(view.getSnapshot()).toHaveLength(1);
     expect(view.getSnapshot()[0]!.data).toBe('for bob');
+  });
+
+  it('P2: a full re-snapshot needs only one committed-state budget', async () => {
+    const fake = new FakeStreamTransport();
+    const { c, conn } = await connected({ inbound: { stateCount: 6000, stateBytes: 1024 * 1024 } }, fake);
+    const view = c.topic('$presence/big').values().open();
+    const sub = c.topic('$presence/big').subscribe();
+    sub.on('error', () => {});
+    const ack = (corr: bigint) => ({ corr, msg: { type: 'subAck', topicId: 3n, delivery: DeliveryClass.LastValue, catchingUp: false, snapshotFollows: true, deliveries: [] } }) as const;
+    const evs = Array.from({ length: 5000 }, (_, i) => event(3n, EPOCH, BigInt(i + 1), '{}', { key: `u${i}` }));
+    const snap = (id: bigint, chunk: number, lastChunk: boolean, start: number, end: number) => ({ corr: 0n, msg: { type: 'snapshot', topicId: 3n, snapshotId: id, chunk, lastChunk, fence: lastChunk ? { epoch: EPOCH, seq: 5000n } : undefined, events: evs.slice(start, end) } }) as const;
+    conn.push(ack((await conn.next('subscribe')).corr), snap(1n, 0, true, 0, 5000));
+    await until(() => view.getSnapshot().size === 5000);
+    expect(sub.status).toBe('active');
+    const before = c.diagnostics().retainedStateBytes;
+    conn.drop();
+    const conn2 = await fake.nextConn();
+    await conn2.welcome();
+    conn2.push(ack((await conn2.next('subscribe')).corr), snap(2n, 0, false, 0, 2500));
+    await tick();
+    expect(view.getSnapshot().size).toBe(5000);
+    expect(c.diagnostics().retainedStateBytes).toBe(before);
+    // Interrupt assembly; its temporary reservation must be released.
+    conn2.drop();
+    const conn3 = await fake.nextConn();
+    await conn3.welcome();
+    conn3.push(ack((await conn3.next('subscribe')).corr), snap(3n, 0, false, 0, 2500), snap(3n, 1, true, 2500, 5000));
+    await until(() => sub.status === 'active');
+    await tick(50);
+    expect(sub.status).toBe('active');
+    expect(view.getSnapshot().size).toBe(5000);
+    expect(c.diagnostics().kvValues).toBe(5000);
+    expect(c.diagnostics().retainedStateBytes).toBe(before);
+    await until(() => c.diagnostics().inboundCount === 0);
+  });
+
+  it('reserves concurrent replacement growth without charging either committed copy twice', async () => {
+    const { c, conn } = await connected({ inbound: { stateCount: 6 } });
+    const a = c.topic('room/state-a'), b = c.topic('room/state-b');
+    const av = a.values().open(), bv = b.values().open();
+    const as = a.subscribe(), bs = b.subscribe();
+    const ack = (id: bigint) => ({ type: 'subAck', topicId: id, delivery: DeliveryClass.LastValue, catchingUp: false, snapshotFollows: true, deliveries: [] }) as const;
+    const snap = (id: bigint, sid: bigint, chunk: number, lastChunk: boolean, keys: string[]) => ({ type: 'snapshot', topicId: id, snapshotId: sid, chunk, lastChunk, events: keys.map((k, i) => event(id, EPOCH, BigInt(i + 1), '{}', { key: k })) }) as const;
+    conn.reply((await conn.next('subscribe')).corr, ack(61n));
+    conn.reply((await conn.next('subscribe')).corr, ack(62n));
+    await Promise.all([as.ready, bs.ready]);
+    conn.reply(0n, snap(61n, 1n, 0, true, ['a', 'b']));
+    conn.reply(0n, snap(62n, 1n, 0, true, ['a', 'b']));
+    await until(() => av.getSnapshot().size === 2);
+    await until(() => bv.getSnapshot().size === 2);
+    conn.reply(0n, snap(61n, 2n, 0, false, ['a', 'b']));
+    conn.reply(0n, snap(62n, 2n, 0, false, ['a', 'b']));
+    await tick();
+    expect(av.getSnapshot().size).toBe(2);
+    expect(bv.getSnapshot().size).toBe(2);
+    conn.reply(0n, snap(61n, 2n, 1, true, ['c']));
+    conn.reply(0n, snap(62n, 2n, 1, true, ['c']));
+    await until(() => av.getSnapshot().size === 3 && bv.getSnapshot().size === 3);
+    expect(as.status).toBe('active');
+    expect(bs.status).toBe('active');
+    expect(c.diagnostics().kvValues).toBe(6);
+    await until(() => c.diagnostics().inboundCount === 0);
+  });
+
+  it('sheds the largest iterator backlog rather than a healthy iterator at the aggregate byte limit', async () => {
+    const budget: IteratorBudget = { bytes: 0, count: 0, owners: new Set() };
+    const slow = Array.from({ length: 4 }, () => new AsyncInbox<number>(budget));
+    const healthy = new AsyncInbox<number>(budget);
+    for (const inbox of slow) for (let i = 0; i < 32; i++) expect(inbox.offer(i, 65536)).toBe(true);
+    expect(budget.bytes).toBe(8 * 1024 * 1024);
+    expect(healthy.offer(42, 256)).toBe(true);
+    expect(await healthy.iterate().next()).toEqual({ value: 42, done: false });
+    await expect(slow[0]!.iterate().next()).rejects.toMatchObject({ code: Code.QueueFull });
+    for (const inbox of [...slow, healthy]) inbox.close();
+    expect(budget.bytes).toBe(0);
+    expect(budget.count).toBe(0);
+    expect(budget.owners.size).toBe(0);
   });
 });
