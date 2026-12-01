@@ -1094,6 +1094,11 @@ describe('topic views', () => {
     expect(two.getSnapshot()).toHaveLength(1);
     two.dispose();
     two.dispose();
+    expect(c.topic('chat/leases').messages).toBe(a.messages);
+    const remount = b.messages.open();
+    expect(remount.getSnapshot()).toHaveLength(1);
+    remount.dispose();
+    await until(() => c.diagnostics().viewTopics === 0);
     expect(a.messages.getSnapshot()).toEqual([]);
     expect(b.messages.open().getSnapshot()).toEqual([]);
   });

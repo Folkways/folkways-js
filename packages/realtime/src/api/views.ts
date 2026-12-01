@@ -10,9 +10,13 @@ import type { Message, TopicMessage, TopicView, ViewLease } from './types';
 export const MESSAGE_WINDOW = 100;
 const MESSAGE_BYTES = 16 * 1024 * 1024;
 const TOPIC_MESSAGE_BYTES = 2 * 1024 * 1024;
+const sizes = new WeakMap<Message, number>();
 function messageBytes(m: Message): number {
-  let bytes = m.payload.buffer.byteLength + m.payload.byteLength + 256;
+  const cached = sizes.get(m);
+  if (cached !== undefined) return cached;
+  let bytes = m.payload.byteLength * 2 + 256;
   for (const [k, v] of Object.entries(m.headers)) bytes += 2 * (k.length + v.length);
+  sizes.set(m, bytes);
   return bytes;
 }
 
@@ -21,14 +25,19 @@ type Entry = TopicMessage & { readonly localId?: string; readonly ackedId?: stri
 const EMPTY_MESSAGES: readonly TopicMessage[] = Object.freeze([]);
 const EMPTY_VALUES: ReadonlyMap<string, Message> = new Map();
 
-function port<T>(read: () => T, open: () => ViewLease<T>): TopicView<T> {
+function port<T>(read: () => T, open: () => ViewLease<T>, report: (err: unknown) => void): TopicView<T> {
   return {
     getSnapshot: read,
     open,
     subscribe(listener) {
-      const lease = open();
-      const off = lease.subscribe(listener);
-      return () => { off(); lease.dispose(); };
+      try {
+        const lease = open();
+        const off = lease.subscribe(listener);
+        return () => { off(); lease.dispose(); };
+      } catch (err) {
+        report(err);
+        return () => {};
+      }
     },
   };
 }
@@ -64,6 +73,8 @@ export class TopicViews {
   private bytes = 0;
   private messageRefs = 0;
   private messageGeneration = 0;
+  private messageLinger?: ReturnType<typeof setTimeout>;
+  private disposed = false;
   private readonly valueViews = new Map<string | undefined, ValueSlot>();
   private readonly leases = new Set<LeaseDisposer>();
 
@@ -71,14 +82,14 @@ export class TopicViews {
     private readonly topic: string,
     private readonly engine: Engine,
     private readonly onEmpty: () => void,
-    private readonly budget: { bytes: number },
+    private readonly budget: { bytes: number; leases: number },
   ) {
     this.messages = new Live<readonly TopicMessage[]>(EMPTY_MESSAGES, this.onError);
   }
 
   private readonly onError = (err: unknown) => this.engine.log.error('view listener threw', { topic: this.topic, err });
 
-  get hasMessages(): boolean { return this.messageRefs > 0; }
+  get hasMessages(): boolean { return this.messageRefs > 0 || this.messageLinger !== undefined; }
   get generation(): number { return this.messageGeneration; }
   get empty(): boolean { return !this.hasMessages && this.valueViews.size === 0; }
   get leaseCount(): number { return this.leases.size; }
@@ -96,12 +107,14 @@ export class TopicViews {
       if (disposed) return;
       disposed = true;
       this.leases.delete(dispose);
+      this.budget.leases--;
       for (const off of listeners) off();
       listeners.clear();
       release();
       if (this.empty) this.onEmpty();
     };
     this.leases.add(dispose);
+    this.budget.leases++;
     return {
       getSnapshot: () => disposed ? empty : live.getSnapshot(),
       subscribe(listener) {
@@ -115,16 +128,30 @@ export class TopicViews {
   }
 
   openMessages(): ViewLease<readonly TopicMessage[]> {
+    clearTimeout(this.messageLinger);
+    this.messageLinger = undefined;
     this.messageRefs++;
     return this.lease(this.messages, EMPTY_MESSAGES, () => {
-      if (--this.messageRefs === 0) {
-        this.messageGeneration++;
-        this.budget.bytes -= this.bytes;
-        this.bytes = 0;
-        this.list = [];
-        this.messages.set(EMPTY_MESSAGES);
-      }
+      if (--this.messageRefs !== 0) return;
+      // Only an active subscription benefits from remount grace.
+      if (!this.disposed && this.engine.registry.get(this.topic)?.listeners.size) {
+        this.messageLinger = setTimeout(() => {
+          this.messageLinger = undefined;
+          this.clearMessages();
+          if (this.empty) this.onEmpty();
+        }, 0);
+      } else this.clearMessages();
     });
+  }
+
+  private clearMessages(): void {
+    clearTimeout(this.messageLinger);
+    this.messageLinger = undefined;
+    this.messageGeneration++;
+    this.budget.bytes -= this.bytes;
+    this.bytes = 0;
+    this.list = [];
+    this.messages.set(EMPTY_MESSAGES);
   }
 
   values(event?: string): ReadonlyMap<string, Message> {
@@ -150,11 +177,8 @@ export class TopicViews {
 
   /** Invalidate leases and their snapshots on identity change or terminal close. */
   dispose(): void {
-    this.messageGeneration++;
-    this.budget.bytes -= this.bytes;
-    this.bytes = 0;
-    this.list = [];
-    this.messages.set(EMPTY_MESSAGES);
+    this.disposed = true;
+    this.clearMessages();
     for (const slot of this.valueViews.values()) slot.live.set(EMPTY_VALUES);
     for (const dispose of [...this.leases]) dispose();
   }
@@ -272,7 +296,7 @@ export class TopicViews {
     this.budget.bytes += bytes - this.bytes;
     this.bytes = bytes;
     this.list = next;
-    this.messages.set(Object.freeze([...next]));
+    this.messages.set(Object.freeze(next));
     return true;
   }
 
@@ -304,7 +328,10 @@ export class TopicViews {
 export class ViewRegistry {
   private readonly states = new Map<string, TopicViews>();
   private closed = false;
-  private readonly budget = { bytes: 0 };
+  private readonly budget = { bytes: 0, leases: 0 };
+  private readonly messagePorts = new Map<string, TopicView<readonly TopicMessage[]>>();
+  private readonly valuePorts = new Map<string, ValuesView>();
+  private readonly report = (err: unknown) => this.engine.log.warn('view subscription unavailable', { err });
   get messageBytes(): number { return this.budget.bytes; }
   constructor(private readonly engine: Engine) {}
 
@@ -323,7 +350,7 @@ export class ViewRegistry {
 
   private acquire(name: string): TopicViews {
     if (this.closed) throw new RealtimeError(Code.ClientClosed, { local: true });
-    if (this.counts().viewLeases >= 1024) throw new RealtimeError(Code.QueueFull, { local: true, message: 'view lease budget exceeded' });
+    if (this.budget.leases >= 1024) throw new RealtimeError(Code.QueueFull, { local: true, message: 'view lease budget exceeded' });
     let state = this.states.get(name);
     if (!state) {
       const owner = new TopicViews(name, this.engine, () => {
@@ -335,24 +362,38 @@ export class ViewRegistry {
     return state;
   }
 
+  // Passive addresses are bounded; active addresses stay stable across render churn.
+  private address<T>(map: Map<string, T>, key: string, create: () => T, active: (key: string) => boolean): T {
+    const existing = map.get(key);
+    if (existing) { map.delete(key); map.set(key, existing); return existing; }
+    const value = create();
+    if (map.size >= 2048) {
+      for (const k of map.keys()) if (!active(k)) { map.delete(k); break; }
+    }
+    if (map.size < 2048) map.set(key, value);
+    return value;
+  }
+
   messages(name: string): TopicView<readonly TopicMessage[]> {
-    return port(
+    return this.address(this.messagePorts, name, () => port(
       () => this.get(name)?.messages.getSnapshot() ?? EMPTY_MESSAGES,
-      () => this.acquire(name).openMessages(),
-    );
+      () => this.acquire(name).openMessages(), this.report,
+    ), (key) => !!this.get(key)?.hasMessages);
   }
 
   values(name: string, event?: string): ValuesView {
-    return new ValuesView(port(
+    const key = JSON.stringify([name, event]);
+    return this.address(this.valuePorts, key, () => new ValuesView(port(
       () => this.get(name)?.values(event) ?? EMPTY_VALUES,
-      () => this.acquire(name).openValues(event),
-    ));
+      () => this.acquire(name).openValues(event), this.report,
+    )), (id) => this.states.has(JSON.parse(id)[0]));
   }
 
   clear(closed = false): void {
     this.closed = closed;
     const states = [...this.states.values()];
     this.states.clear();
+    this.messagePorts.clear(); this.valuePorts.clear();
     for (const state of states) state.dispose();
   }
 }
