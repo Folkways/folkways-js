@@ -52,7 +52,6 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   private resolveReady!: () => void;
   private rejectReady!: (e: RealtimeError) => void;
   private readonly entry: TopicEntry;
-  private readonly consumers = new Set<(message: M) => Promise<void>>();
   private readonly inboxes = new Set<AsyncInbox<M>>();
 
   constructor(
@@ -99,27 +98,19 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     this.removeAllListeners();
   }
 
-  /** Iteration participates in backpressure; the cursor advances on the next pull. */
+  /** Each iterator has an isolated bounded buffer. Overflow fails only that iterator. */
   async *[Symbol.asyncIterator](): AsyncIterator<M> {
     if (this.isTerminal()) return;
+    if (this.inboxes.size >= 16) throw new RealtimeError(Code.QueueFull, { topic: this.topic, local: true, message: 'too many iterators' });
     const inbox = new AsyncInbox<M>();
     this.inboxes.add(inbox);
-    const off = this.consume((m) => inbox.offer(m));
     try { yield* inbox.iterate(); }
-    finally { off(); this.inboxes.delete(inbox); inbox.close(); }
+    finally { this.inboxes.delete(inbox); inbox.close(); }
   }
 
-  /** @internal A pull consumer participates in delivery completion. */
-  consume(fn: (message: M) => Promise<void>): () => void {
-    if (this.isTerminal()) return () => {};
-    this.consumers.add(fn);
-    return () => { this.consumers.delete(fn); };
-  }
-
-  private closeInboxes(error?: Error): void {
-    for (const inbox of this.inboxes) inbox.close(error);
+  private closeInboxes(drain = false): void {
+    for (const inbox of this.inboxes) inbox.close(undefined, drain);
     this.inboxes.clear();
-    this.consumers.clear();
   }
 
   // ------------------------------------------------- TopicListener (layer 2)
@@ -139,8 +130,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     const m = toMessage(d) as M;
     await this.deliver(m);
     if (this.isTerminal()) return;
-    if (this.consumers.size) await Promise.all([...this.consumers].map((consume) => consume(m)));
-    if (this.isTerminal()) return;
+    for (const inbox of this.inboxes) if (!inbox.offer(m, m.payload.byteLength + 256)) this.inboxes.delete(inbox);
     if (m.cursor) this.cursorValue = m.cursor;
     this.emit('message', m);
   }
@@ -177,7 +167,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   /** @internal */
   onFailed(err: RealtimeError): void {
     if (this.isTerminal()) return;
-    this.closeInboxes(err);
+    this.closeInboxes(!err.local);
     this.setStatus('failed');
     this.rejectReady(err);
     if (this.listenerCount('error') > 0) this.emit('error', err);
@@ -188,7 +178,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   /** @internal */
   onEnded(err: RealtimeError): void {
     if (this.isTerminal()) return;
-    this.closeInboxes(err);
+    this.closeInboxes(!err.local);
     this.setStatus('ended');
     this.rejectReady(err);
     this.emit('ended', err);

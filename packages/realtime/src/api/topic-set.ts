@@ -81,17 +81,18 @@ export class SetSubscription<M = unknown> extends Emitter<SetSubscriptionEvents<
     this.removeAllListeners();
   }
 
-  /** Pull consumers share the inbound backpressure of their child subscriptions. */
+  /** Pull consumers have isolated bounded buffers. Member termination does not end iteration. */
   async *[Symbol.asyncIterator](): AsyncIterator<M> {
     if (this.closed) return;
+    if (this.inboxes.size >= 16) throw new RealtimeError(Code.QueueFull, { local: true, message: 'too many iterators' });
     const inbox = new AsyncInbox<M>();
     this.inboxes.add(inbox);
     try { yield* inbox.iterate(); }
     finally { this.inboxes.delete(inbox); inbox.close(); }
   }
 
-  private closeInboxes(error?: Error): void {
-    for (const inbox of this.inboxes) inbox.close(error);
+  private closeInboxes(): void {
+    for (const inbox of this.inboxes) inbox.close();
     this.inboxes.clear();
   }
 
@@ -112,16 +113,13 @@ export class SetSubscription<M = unknown> extends Emitter<SetSubscriptionEvents<
       events: this.opts.events,
     });
     this.subs.set(name, sub as unknown as Subscription);
-    sub.consume(async (m) => {
-      if (this.inboxes.size) await Promise.all([...this.inboxes].map((inbox) => inbox.offer(m as M)));
+    sub.on('message', (m) => {
+      for (const inbox of this.inboxes) if (!inbox.offer(m as M, m.payload.byteLength + 256)) this.inboxes.delete(inbox);
+      this.emit('message', m as M);
     });
-    sub.on('message', (m) => this.emit('message', m as M));
     sub.on('gap', (g) => this.emit('gap', g));
-    sub.on('error', (e) => {
-      if (sub.status === 'failed') this.closeInboxes(e);
-      this.report(e);
-    });
-    sub.on('ended', (e) => { this.closeInboxes(e); this.emit('ended', e); });
+    sub.on('error', (e) => this.report(e));
+    sub.on('ended', (e) => { this.emit('ended', e); this.report(e); });
     return sub.ready.then(
       () => undefined,
       (err: RealtimeError) => err,

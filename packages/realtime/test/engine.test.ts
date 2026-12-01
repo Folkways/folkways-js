@@ -993,6 +993,26 @@ describe('subscribe', () => {
     expect(set).toHaveBeenCalledWith(`fw/${DEV_SEGMENT}/alice/c/chat%2Flobby`, `${EPOCH}:4`);
   });
 
+  it('does not stall callback listeners behind an idle iterator', async () => {
+    const { c, conn } = await connected();
+    const room = c.topic('chat/iterator');
+    const seen: unknown[] = [];
+    const callback = room.subscribe((m) => { seen.push(m.data); });
+    const pull = room.subscribe();
+    const s = await conn.next('subscribe');
+    conn.reply(s.corr, { type: 'subAck', topicId: 7n, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [] });
+    await Promise.all([callback.ready, pull.ready]);
+    const iterator = pull[Symbol.asyncIterator]();
+    const first = iterator.next();
+    conn.reply(0n, { type: 'deliver', topicId: 7n, delivery: DeliveryClass.Durable, replayed: false,
+      events: [event(7n, EPOCH, 1n, 'one'), event(7n, EPOCH, 2n, 'two'), event(7n, EPOCH, 3n, 'three')] });
+    expect((await first).value.data).toBe('one');
+    await until(() => seen.length === 3);
+    expect(seen).toEqual(['one', 'two', 'three']);
+    expect((await iterator.next()).value.data).toBe('two');
+    await iterator.return?.();
+  });
+
   it('supports for-await iteration', async () => {
     const { c, conn } = await connected();
     const sub = c.topic<{ '': string }>('chat/lobby').subscribe();
