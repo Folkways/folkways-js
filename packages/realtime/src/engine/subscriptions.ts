@@ -325,7 +325,7 @@ export class SubscriptionRegistry {
   private readonly signalTtlMs: number;
   private readonly expiry: ExpiryScheduler<SignalExpiry>;
   private readonly expiryKeys = new Map<TopicEntry, Map<string, SignalExpiry>>();
-  private readonly pendingValueChanges = new Set<TopicEntry>();
+  private readonly pendingValueChanges = new Map<TopicEntry, readonly TopicListener[] | undefined>();
   private valueRefreshQueued = false;
   private queuedCount = 0;
   private queuedBytes = 0;
@@ -770,9 +770,9 @@ export class SubscriptionRegistry {
   /** Coalesce wire frames and shared view consumers, outside the callback chain.
    * Never invoke app code while the registry is mutating subscription state.
    */
-  private queueValuesChanged(entry: TopicEntry): void {
-    if (entry.listeners.size === 0 && !this.opts.valuesChanged) return;
-    this.pendingValueChanges.add(entry);
+  private queueValuesChanged(entry: TopicEntry, terminalListeners?: readonly TopicListener[]): void {
+    if (entry.listeners.size === 0 && !terminalListeners?.length && !this.opts.valuesChanged) return;
+    this.pendingValueChanges.set(entry, terminalListeners);
     if (this.valueRefreshQueued) return;
     this.valueRefreshQueued = true;
     queueMicrotask(() => {
@@ -780,10 +780,10 @@ export class SubscriptionRegistry {
       const entries = [...this.pendingValueChanges];
       this.pendingValueChanges.clear();
       const notified = new Set<() => void>();
-      for (const entry of entries) {
+      for (const [entry, terminalListeners] of entries) {
         this.opts.valuesChanged?.(entry.name);
-        for (const listener of [...entry.listeners]) {
-          if (!entry.listeners.has(listener)) continue;
+        for (const listener of terminalListeners ?? [...entry.listeners]) {
+          if (!terminalListeners && !entry.listeners.has(listener)) continue;
           const refresh = listener.onValuesChanged;
           if (!refresh || notified.has(refresh)) continue;
           notified.add(refresh);
@@ -821,7 +821,7 @@ export class SubscriptionRegistry {
     this.terminate(entry, (l) => l.onFailed(err));
   }
 
-  private drop(entry: TopicEntry): void {
+  private drop(entry: TopicEntry, terminalListeners?: readonly TopicListener[]): void {
     entry.removed = true;
     entry.positionGen++;
     this.clearSnapshot(entry);
@@ -829,8 +829,8 @@ export class SubscriptionRegistry {
     entry.work.length = 0;
     this.clearValues(entry.kv);
     this.clearSignals(entry);
-    // Even if a handler is blocked, a retained view must drop the removed entry.
-    this.queueValuesChanged(entry);
+    // Keep the final invalidation until the next microtask even after listeners detach.
+    this.queueValuesChanged(entry, terminalListeners);
     if (this.byName.get(entry.name) === entry) {
       this.byName.delete(entry.name);
       this.opts.cursorStore.release?.(entry.name);
@@ -894,7 +894,7 @@ export class SubscriptionRegistry {
   private terminate(entry: TopicEntry, fn: (l: TopicListener) => void | Promise<void>): void {
     const listeners = [...entry.listeners];
     entry.listeners.clear();
-    this.drop(entry);
+    this.drop(entry, listeners);
     // Do not wait for a blocked application callback to report a terminal error.
     for (const listener of listeners) {
       try { void Promise.resolve(fn(listener)).catch((err) => this.opts.logger.error('subscription callback failed', { err })); }
