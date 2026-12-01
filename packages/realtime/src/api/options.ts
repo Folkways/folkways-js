@@ -225,7 +225,7 @@ export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
     signalTtlMs,
     offlineQueueMax: o.offlineQueue === false ? 0 : positive(o.offlineQueue?.maxSize, 1_000, 'offlineQueue.maxSize'),
     pendingPublishMax: budget(o.pendingPublishes?.maxCount, 1_000, 'pendingPublishes.maxCount'),
-    pendingPublishBytes: budget(o.pendingPublishes?.maxBytes, 16 * 1024 * 1024, 'pendingPublishes.maxBytes'),
+    pendingPublishBytes: budget(o.pendingPublishes?.maxBytes, 8 * 1024 * 1024, 'pendingPublishes.maxBytes'),
     inbound: {
       perTopicCount: budget(o.inbound?.perTopicCount, 4096, 'inbound.perTopicCount'),
       perTopicBytes: budget(o.inbound?.perTopicBytes, 4 * 1024 * 1024, 'inbound.perTopicBytes'),
@@ -242,7 +242,7 @@ export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
         ? false
         : {
             messagesPerTopic: positive(o.cache?.messagesPerTopic, 100, 'cache.messagesPerTopic'),
-            maxBytes: positive(o.cache?.maxBytes, 5 * 1024 * 1024, 'cache.maxBytes'),
+            maxBytes: positive(o.cache?.maxBytes, 2 * 1024 * 1024, 'cache.maxBytes'),
           },
     longPoll: {
       waitMs: positive(o.longPoll?.waitMs, 25_000, 'longPoll.waitMs'),

@@ -156,6 +156,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
   private downSince?: number;
   /** The current session is being replaced by a WebSocket one (not a failure). */
   private switching = false;
+  private changingIdentity = false;
   private wsProbe?: ReturnType<typeof setTimeout>;
   private readonly restoredScopes = new Set<string>();
   private readonly stopController = new AbortController();
@@ -192,9 +193,10 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     });
     this.publishes = new PublishQueue(
       {
-        canSend: () => this.stateValue === 'connected' && !!this.session,
+        canSend: () => !this.changingIdentity && this.stateValue === 'connected' && !!this.session,
         send: (items) => this.session?.sendPublishes(items),
         refusal: () => {
+          if (this.changingIdentity) return localError(Code.IdentityChanged, 'identity changing');
           if (this.stateValue === 'failed') return this.fatalError;
           if (this.stateValue === 'offline') return localError(Code.NotConnected, 'offline');
           return undefined;
@@ -384,6 +386,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     }
     this.log.info('identity changed; reconnecting');
     const err = localError(Code.IdentityChanged, 'the token is for another identity');
+    this.changingIdentity = true;
     this.publishes.rejectAll(err);
     this.registry.close(err);
     this.registry.resetCache();
@@ -394,11 +397,12 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.store.unsetScope();
     await this.store.wipe(old);
     this.scopeFromToken(token);
-    this.emit('identityChanged', previous, claims.sub);
     if (this.session && this.stateValue === 'connected') {
       this.switching = true;
       this.session.close(Code.Ok, 'identity changed');
     }
+    this.changingIdentity = false;
+    this.emit('identityChanged', previous, claims.sub);
   }
 
   /**
@@ -471,8 +475,8 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
   }
 
   subscribe(topic: string, spec: SubscribeSpec, listener: TopicListener): TopicEntry {
-    if (this.closedForGood) {
-      const err = this.fatalError ?? localError(Code.ClientClosed, 'client closed');
+    if (this.closedForGood || this.changingIdentity) {
+      const err = this.changingIdentity ? localError(Code.IdentityChanged, 'identity changing') : this.fatalError ?? localError(Code.ClientClosed, 'client closed');
       const entry = new TopicEntry(topic, spec, this.store.cursors(), this.log);
       entry.removed = true;
       queueMicrotask(() => listener.onEnded(err));

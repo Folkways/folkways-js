@@ -169,7 +169,7 @@ export class PublishQueue {
     if (payload !== body.payload) body = { ...body, payload };
     let bytes = body.payload.buffer.byteLength + 128 + 2 * (topic.length + (body.name?.length ?? 0) + (body.key?.length ?? 0));
     for (const [k, v] of body.headers ?? []) bytes += 2 * (k.length + v.length) + 32;
-    if (this.entries.size >= (this.opts.maxPending ?? 1_000) || this.pendingBytes + bytes > (this.opts.maxPendingBytes ?? 16 * 1024 * 1024)) {
+    if (this.entries.size >= (this.opts.maxPending ?? 1_000) || this.pendingBytes + bytes > (this.opts.maxPendingBytes ?? 8 * 1024 * 1024)) {
       if (!wantsAck) return Promise.resolve(undefined);
       return Promise.reject(localError(Code.QueueFull, 'pending publish budget exceeded'));
     }

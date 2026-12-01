@@ -8,7 +8,7 @@ import type { Message, TopicMessage, TopicView, ViewLease } from './types';
 
 /** Stream events kept in `topic.messages`, oldest dropped first. */
 export const MESSAGE_WINDOW = 100;
-const MESSAGE_BYTES = 16 * 1024 * 1024;
+const MESSAGE_BYTES = 8 * 1024 * 1024;
 const TOPIC_MESSAGE_BYTES = 2 * 1024 * 1024;
 const sizes = new WeakMap<Message, number>();
 function messageBytes(m: Message): number {
