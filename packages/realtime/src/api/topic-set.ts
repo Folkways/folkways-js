@@ -85,7 +85,7 @@ export class SetSubscription<M = unknown> extends Emitter<SetSubscriptionEvents<
   async *[Symbol.asyncIterator](): AsyncIterator<M> {
     if (this.closed) return;
     if (this.inboxes.size >= 16) throw new RealtimeError(Code.QueueFull, { local: true, message: 'too many iterators' });
-    const inbox = new AsyncInbox<M>();
+    const inbox = new AsyncInbox<M>(this.engine.iteratorBudget);
     this.inboxes.add(inbox);
     try { yield* inbox.iterate(); }
     finally { this.inboxes.delete(inbox); inbox.close(); }

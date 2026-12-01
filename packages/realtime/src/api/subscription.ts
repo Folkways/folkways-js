@@ -102,14 +102,14 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   async *[Symbol.asyncIterator](): AsyncIterator<M> {
     if (this.isTerminal()) return;
     if (this.inboxes.size >= 16) throw new RealtimeError(Code.QueueFull, { topic: this.topic, local: true, message: 'too many iterators' });
-    const inbox = new AsyncInbox<M>();
+    const inbox = new AsyncInbox<M>(this.engine.iteratorBudget);
     this.inboxes.add(inbox);
     try { yield* inbox.iterate(); }
     finally { this.inboxes.delete(inbox); inbox.close(); }
   }
 
-  private closeInboxes(drain = false): void {
-    for (const inbox of this.inboxes) inbox.close(undefined, drain);
+  private closeInboxes(error?: Error, drain = false): void {
+    for (const inbox of this.inboxes) inbox.close(error, drain);
     this.inboxes.clear();
   }
 
@@ -167,7 +167,8 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   /** @internal */
   onFailed(err: RealtimeError): void {
     if (this.isTerminal()) return;
-    this.closeInboxes(!err.local);
+    // Surface loss explicitly; buffered items are dropped, so resume from the last consumed cursor.
+    this.closeInboxes(err);
     this.setStatus('failed');
     this.rejectReady(err);
     if (this.listenerCount('error') > 0) this.emit('error', err);
@@ -178,7 +179,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   /** @internal */
   onEnded(err: RealtimeError): void {
     if (this.isTerminal()) return;
-    this.closeInboxes(!err.local);
+    this.closeInboxes(err.local && (err.code === Code.ClientClosed || err.code === Code.IdentityChanged) ? undefined : err);
     this.setStatus('ended');
     this.rejectReady(err);
     this.emit('ended', err);

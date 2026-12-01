@@ -177,7 +177,14 @@ export class TopicViews {
     });
   }
 
-  /** Invalidate leases and their snapshots on identity change or terminal close. */
+  /** Clear identity-owned data while preserving UI-owned leases. */
+  reset(): void {
+    this.clearMessages();
+    for (const slot of this.valueViews.values()) slot.live.set(EMPTY_VALUES);
+    if (this.empty) this.onEmpty();
+  }
+
+  /** Invalidate leases and snapshots on terminal close. */
   dispose(): void {
     this.disposed = true;
     this.clearMessages();
@@ -405,6 +412,10 @@ export class ViewRegistry {
   clear(closed = false): void {
     this.closed = closed;
     const states = [...this.states.values()];
+    if (!closed) {
+      for (const state of states) state.reset();
+      return;
+    }
     this.states.clear();
     this.messagePorts.clear(); this.valuePorts.clear();
     for (const state of states) state.dispose();

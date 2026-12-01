@@ -132,6 +132,8 @@ interface Decision {
  */
 export class Engine extends Emitter<EngineEvents> implements SessionHost {
   readonly registry: SubscriptionRegistry;
+  /** Shared client-wide budget for public async iterators. */
+  readonly iteratorBudget = { bytes: 0, count: 0, owners: 0 };
   readonly publishes: PublishQueue;
   readonly tokens: TokenManager;
   /** The local store, under the current segment/identity scope. */
