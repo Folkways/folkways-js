@@ -62,6 +62,11 @@ export const KEYS = { cursor: 'c/', outbox: 'o/', messages: 'm/', values: 'v/' }
 export class ScopedStore {
   private prefixValue?: string;
   private waiters: ((p: string) => void)[] = [];
+  private generation = 0;
+  private readonly activeCursors = new Set<string>();
+  private readonly inactiveCursors = new Map<string, true>();
+
+  get inactiveCursorCount(): number { return this.inactiveCursors.size; }
 
   constructor(
     readonly store: Store,
@@ -76,6 +81,7 @@ export class ScopedStore {
   setScope(prefix: string): string | undefined {
     const prev = this.prefixValue;
     if (prev === prefix) return undefined;
+    if (prev !== undefined) { this.generation++; this.inactiveCursors.clear(); }
     this.prefixValue = prefix;
     const w = this.waiters;
     this.waiters = [];
@@ -85,7 +91,10 @@ export class ScopedStore {
 
   /** Forgets the scope (identity changing); reads wait for the next one. */
   unsetScope(): void {
+    this.generation++;
     this.prefixValue = undefined;
+    this.activeCursors.clear();
+    this.inactiveCursors.clear();
   }
 
   scope(): Promise<string> {
@@ -136,15 +145,47 @@ export class ScopedStore {
   /** Cursors per topic, as the subscription registry reads and writes them. */
   cursors(): CursorStore {
     const key = (topic: string) => KEYS.cursor + encodeURIComponent(topic);
+    const rememberInactive = (topic: string, prefix: string) => {
+      if (this.store.persistent || this.activeCursors.has(topic)) return;
+      this.inactiveCursors.delete(topic);
+      this.inactiveCursors.set(topic, true);
+      while (this.inactiveCursors.size > 1024) {
+        const oldest = this.inactiveCursors.keys().next().value!;
+        this.inactiveCursors.delete(oldest);
+        void Promise.resolve(this.store.delete(prefix + key(oldest))).catch((err) => this.log.warn('cursor eviction failed', { err }));
+      }
+    };
     return {
-      get: async (topic) => parseCursor(await this.get(key(topic))),
-      set: async (topic, c: Cursor) => {
-        // Cursors only move forward: another tab sharing the store may be ahead.
-        const prev = parseCursor(await this.get(key(topic)));
-        if (prev && prev.epoch === c.epoch && prev.seq >= c.seq) return;
-        await this.set(key(topic), formatCursor(c));
+      retain: (topic) => { this.activeCursors.add(topic); this.inactiveCursors.delete(topic); },
+      release: (topic) => {
+        this.activeCursors.delete(topic);
+        if (this.prefixValue !== undefined) rememberInactive(topic, this.prefixValue);
       },
-      delete: (topic) => this.delete(key(topic)),
+      get: async (topic) => {
+        const gen = this.generation;
+        const prefix = await this.scope();
+        if (gen !== this.generation) return undefined;
+        const value = await this.store.get(prefix + key(topic));
+        return gen === this.generation ? parseCursor(value) : undefined;
+      },
+      set: async (topic, c: Cursor) => {
+        const gen = this.generation;
+        const prefix = await this.scope();
+        if (gen !== this.generation) return;
+        // Pin the prefix across asynchronous reads and writes.
+        const prev = parseCursor(await this.store.get(prefix + key(topic)));
+        if (gen !== this.generation) return;
+        if (prev && prev.epoch === c.epoch && prev.seq >= c.seq) return;
+        await this.store.set(prefix + key(topic), formatCursor(c));
+        if (gen === this.generation) rememberInactive(topic, prefix);
+      },
+      delete: async (topic) => {
+        const gen = this.generation;
+        const prefix = await this.scope();
+        if (gen !== this.generation) return;
+        this.inactiveCursors.delete(topic);
+        await this.store.delete(prefix + key(topic));
+      },
     };
   }
 }

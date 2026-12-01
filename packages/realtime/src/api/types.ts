@@ -40,6 +40,33 @@ export interface LiveView<T> {
   subscribe(listener: () => void): () => void;
 }
 
+/** Explicit ownership of a topic view. Dispose when the consumer no longer needs it. */
+export interface ViewLease<T> extends LiveView<T> { dispose(): void; }
+
+/** A passive view address. open() acquires a lease; subscribe() owns one until cleanup. */
+export interface TopicView<T> extends LiveView<T> { open(): ViewLease<T>; }
+
+/** Local resource counts; byte estimates are not process heap measurements. */
+export interface ResourceDiagnostics {
+  readonly activeTopics: number;
+  readonly subscriptions: number;
+  readonly kvValues: number;
+  readonly signalValues: number;
+  readonly inboundCount: number;
+  readonly inboundBytes: number;
+  readonly retainedStateBytes: number;
+  readonly cacheTopics: number;
+  readonly cacheBytes: number;
+  readonly inactiveCursors: number;
+  readonly viewMessageBytes: number;
+  readonly pendingPublishes: number;
+  readonly pendingPublishBytes: number;
+  readonly viewTopics: number;
+  readonly viewLeases: number;
+  readonly viewMessages: number;
+  readonly viewValues: number;
+}
+
 // ---------------------------------------------------------------- session
 
 /** What `connect()` resolves with. The token string itself is never kept here. */

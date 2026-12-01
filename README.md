@@ -73,7 +73,35 @@ if (receipt.uid) {
 void room.publish('typing', { on: true }, { delivery: 'signal', ttlMs: 3_000 });
 ```
 
-`room.messages` exposes the stream message view; `room.values('read')` and `room.values('typing')` expose current state.
+Topic handles are lightweight addresses. Publishing and callback subscriptions are headless by default: they do not retain message history. Open a view lease before receiving or publishing if you need reactive history or current values. Dispose it when you no longer need it. UI bindings using `view.subscribe` acquire a lease automatically and release it on unsubscribe.
+
+```ts
+const messages = room.messages.open();
+const typing = room.values('typing').open();
+// Read messages.getSnapshot() and typing.getSnapshot() while the leases are active.
+messages.dispose();
+typing.dispose();
+```
+
+Views of the same topic share active state. A passive view address does not retain history; opening a message view does not replay historical events by itself.
+
+### Migrating from 0.1.x
+
+- Keep a view lease open while you need history or current values, or use the view's `subscribe` cleanup function in a UI binding. Open the lease before subscribing if you need the initial replay. In React, memoize the topic and view address by client, topic name and event; e.g. `useMemo(() => client.topic(name).messages, [client, name])`, then use `useSyncExternalStore(view.subscribe, view.getSnapshot)`. Active message views have a one-tick remount grace period; after final disposal history is released.
+- Topic handles are addresses, not singleton objects. Compare their names rather than object identity.
+- Headless publishing returns receipts without allocating optimistic messages. Optimistic messages require an active message view. Pending messages have their own budget and settled history is a bounded display window, not durable storage.
+- `for await` consumers have isolated buffers (256 messages / 2 MiB each, 8,192 messages / 8 MiB across the client). Iterator overflow throws `QueueFull` for the affected iterator only; aggregate pressure sheds the largest backlog first. Topic failures throw the terminal error and discard buffered items; save your own last consumed cursor for replay, because the shared cursor tracks callback delivery and enqueueing, not iterator consumption. Unsubscribe, client close and identity change finish iteration normally; a topic-set member ending does not terminate the set.
+- An identity change clears all existing view data and invalidates pending sends, while retaining reactive view leases. Subscribe again after `updateToken()` resolves to receive data authorized for the new identity. Client close disposes leases.
+
+### Local resource limits
+
+`client.diagnostics()` returns local, payload-free counts and estimated bytes. It does not make a network request. These are resource counters, not exact JavaScript heap measurements.
+
+Acknowledged publishes reject with `QueueFull` when the pending publish budget is exhausted (defaults: 1,000 operations, 8 MiB, configurable through `pendingPublishes`). Offline or over-budget signals are best effort. Inbound callback work defaults to 4,096 items / 4 MiB per topic, with a 65,536-item / 32 MiB client-wide backstop. Committed KV/signal state and temporary snapshot assembly each have a 65,536-item / 32 MiB ceiling. Size `stateCount` and `stateBytes` for one copy of each view, not two: replacements reserve the larger of committed and staged state per topic. During atomic replacement both copies may temporarily coexist (up to twice the state budget in aggregate). The last complete state remains visible until the snapshot commits. Configure `inbound.perTopicCount`, `perTopicBytes`, `maxCount`, `maxBytes`, `stateCount` and `stateBytes` for your workload, especially large presence views. On overload the affected subscription fails explicitly. Increase the applicable limit before resubscribing if the current-state snapshot itself exceeds the budget; for stream backlog, recover from the last processed cursor or choose an explicit starting point. Do not assume unprocessed stream events were handled. If a topic is resubscribed while a previous subscription generation drains, accepted events may still reach the old handler but do not enter the replacement generation's shared view or client-wide observers. These limits are independent of the service's quotas.
+
+Message views keep up to 100 settled entries, subject to estimated byte limits (2 MiB per topic and 8 MiB across the client). Old settled display entries may be evicted; pending sends are never silently evicted to admit another optimistic send. The SDK limits view leases to 1,024 per client. The default memory store keeps at most 1,024 inactive cursor entries, in addition to active cursors; after eviction, use an explicit starting position if replay matters. Optional resident cache entries are bounded by their configured byte budget and 256 topics, and may be evicted as whole topics. Evicted cached topics are deleted from persistent storage; serialized cache size is separately bounded with encoding overhead using a one-time per-scope reconciliation and incremental accounting. Independent clients sharing the same persistent namespace can invalidate each other's size estimates; use one cache owner per namespace. Close makes a best-effort flush (up to one second). Cached values are provisional until confirmed by live state.
+
+
 In mixed-type topics, only stream events receive stream sequence numbers. Single-type KV and signal topics can also carry sequence positions. Use the event's `uid` for lasting references such as read receipts, rather than its cursor or display `id`. Signal events have no UID; their unnumbered IDs are best-effort display keys, not durable identifiers.
 
 Event names must contain 1–64 UTF-8 bytes. `defineTopic().rule()` exports a JSON-ready rule with event-local `delivery`, `key_is_publisher` and `ttl_ms` options and `strict_events: true`. Paste the result into the dashboard's topic-rule editor; there are no separate event-option maps.

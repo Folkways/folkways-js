@@ -716,6 +716,51 @@ describe('subscribe', () => {
     expect(sub.cursor).toEqual({ epoch: EPOCH, seq: 2n });
   });
 
+  it('releases a pending subscription and rejects its ready promise on unsubscribe', async () => {
+    const { c } = await connected();
+    const sub = c.topic('chat/pending').subscribe();
+    await sub.unsubscribe();
+    await expect(sub.ready).rejects.toMatchObject({ code: Code.Aborted });
+    expect(sub.status).toBe('closed');
+  });
+
+  it('does not advance a closed subscription cursor when its handler finishes late', async () => {
+    const { c, conn } = await connected();
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    let started = false;
+    const sub = c.topic('chat/lobby').subscribe(async () => {
+      started = true;
+      await blocked;
+    });
+    const s = await conn.next('subscribe');
+    conn.reply(s.corr, { type: 'subAck', topicId: 7n, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [] });
+    await sub.ready;
+    conn.reply(0n, { type: 'deliver', topicId: 7n, delivery: DeliveryClass.Durable, replayed: false, events: [event(7n, EPOCH, 1n, 'one')] });
+    try {
+      await until(() => started);
+      await sub.unsubscribe();
+    } finally {
+      release();
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sub.cursor).toBeUndefined();
+  });
+
+  it('does not pin a large delivery packet through a small retained message', async () => {
+    const { c, conn } = await connected();
+    const messages: Message[] = [];
+    const sub = c.topic('chat/lobby').subscribe((m) => { messages.push(m); });
+    const s = await conn.next('subscribe');
+    conn.reply(s.corr, { type: 'subAck', topicId: 7n, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [] });
+    await sub.ready;
+    conn.reply(0n, { type: 'deliver', topicId: 7n, delivery: DeliveryClass.Durable, replayed: false,
+      events: [event(7n, EPOCH, 1n, 'small'), event(7n, EPOCH, 2n, 'x'.repeat(16384))] });
+    await until(() => messages.length === 2);
+    expect(messages[0]!.data).toBe('small');
+    expect(messages[0]!.payload.buffer.byteLength).toBe(5);
+  });
+
   it('resubscribes after a reconnect from the last cursor', async () => {
     const { fake, c, conn } = await connected();
     const got: Message[] = [];
@@ -794,6 +839,7 @@ describe('subscribe', () => {
 
   it('assembles snapshot chunks, keeps values and applies tombstones', async () => {
     const { c, conn } = await connected();
+    c.topic('rides/42/location').values().open();
     const sub = c.topic('rides/42/location').subscribe();
     const snapshots: Message[][] = [];
     sub.on('snapshot', (ms) => snapshots.push(ms));
@@ -947,6 +993,46 @@ describe('subscribe', () => {
     expect(set).toHaveBeenCalledWith(`fw/${DEV_SEGMENT}/alice/c/chat%2Flobby`, `${EPOCH}:4`);
   });
 
+  it('does not stall callback listeners behind an idle iterator', async () => {
+    const { c, conn } = await connected();
+    const room = c.topic('chat/iterator');
+    const seen: unknown[] = [];
+    const callback = room.subscribe((m) => { seen.push(m.data); });
+    const pull = room.subscribe();
+    const s = await conn.next('subscribe');
+    conn.reply(s.corr, { type: 'subAck', topicId: 7n, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [] });
+    await Promise.all([callback.ready, pull.ready]);
+    const iterator = pull[Symbol.asyncIterator]();
+    const first = iterator.next();
+    conn.reply(0n, { type: 'deliver', topicId: 7n, delivery: DeliveryClass.Durable, replayed: false,
+      events: [event(7n, EPOCH, 1n, 'one'), event(7n, EPOCH, 2n, 'two'), event(7n, EPOCH, 3n, 'three')] });
+    expect((await first).value.data).toBe('one');
+    await until(() => seen.length === 3);
+    expect(seen).toEqual(['one', 'two', 'three']);
+    expect((await iterator.next()).value.data).toBe('two');
+    await iterator.return?.();
+  });
+
+  it('fails only an iterator that exceeds its buffer', async () => {
+    const { c, conn } = await connected();
+    const room = c.topic('chat/iterator-overflow');
+    let seen = 0;
+    const callback = room.subscribe(() => { seen++; });
+    const pull = room.subscribe();
+    const s = await conn.next('subscribe');
+    conn.reply(s.corr, { type: 'subAck', topicId: 7n, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [] });
+    await Promise.all([callback.ready, pull.ready]);
+    const iterator = pull[Symbol.asyncIterator]();
+    const first = iterator.next();
+    for (let base = 0; base < 300; base += 32) conn.reply(0n, { type: 'deliver', topicId: 7n, delivery: DeliveryClass.Durable, replayed: false,
+      events: Array.from({ length: Math.min(32, 300 - base) }, (_, i) => event(7n, EPOCH, BigInt(base + i + 1), 'x')) });
+    expect((await first).done).toBe(false);
+    await until(() => seen === 300);
+    await expect(iterator.next()).rejects.toMatchObject({ code: Code.QueueFull });
+    expect(callback.status).toBe('active');
+    expect(pull.status).toBe('active');
+  });
+
   it('supports for-await iteration', async () => {
     const { c, conn } = await connected();
     const sub = c.topic<{ '': string }>('chat/lobby').subscribe();
@@ -1003,6 +1089,65 @@ describe('topic views', () => {
   const ack = (seq: bigint, uid?: bigint) =>
     ({ type: 'pubAck', topicId: 9n, level: AckMode.Accepted, cursor: { epoch: EPOCH, seq }, duplicate: false, serverTsMs: 7, uid: uid ? { hi: 0n, lo: uid } : undefined }) as const;
 
+  it('shares active view state across lightweight handles and releases the last lease', async () => {
+    const { c, conn } = await connected();
+    const a = c.topic('chat/leases');
+    const b = c.topic('chat/leases');
+    expect(a).not.toBe(b);
+    const sub = b.subscribe();
+    const s = await conn.next('subscribe');
+    conn.reply(s.corr, { type: 'subAck', topicId: 9n, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [] });
+    await sub.ready;
+    const headless = b.publish('message', 'headless');
+    conn.reply((await conn.next('publish')).corr, ack(1n));
+    await headless;
+    expect(a.messages.getSnapshot()).toEqual([]);
+    const one = a.messages.open();
+    const two = b.messages.open();
+    const sent = b.publish('message', 'visible');
+    conn.reply((await conn.next('publish')).corr, ack(2n));
+    await sent;
+    expect(one.getSnapshot()).toBe(two.getSnapshot());
+    expect(one.getSnapshot()).toHaveLength(1);
+    one.dispose();
+    expect(one.getSnapshot()).toEqual([]);
+    expect(two.getSnapshot()).toHaveLength(1);
+    two.dispose();
+    two.dispose();
+    expect(c.topic('chat/leases').messages).toBe(a.messages);
+    const remount = b.messages.open();
+    expect(remount.getSnapshot()).toHaveLength(1);
+    remount.dispose();
+    await until(() => c.diagnostics().viewTopics === 0);
+    expect(a.messages.getSnapshot()).toEqual([]);
+    expect(b.messages.open().getSnapshot()).toEqual([]);
+  });
+
+  it('does not throw when a reactive view subscribes after client close', async () => {
+    const { c } = await connected();
+    const view = c.topic('chat/closed').messages;
+    await c.close();
+    expect(() => view.subscribe(() => {})()).not.toThrow();
+    expect(view.getSnapshot()).toEqual([]);
+  });
+
+  it('does not keep historical topic handles or create headless histories', async () => {
+    const { c, conn } = await connected();
+    const baseline = c.diagnostics();
+    for (let i = 0; i < 100_000; i++) c.topic('churn/' + i);
+    expect(c.diagnostics()).toEqual(baseline);
+    const room = c.topic('chat/headless');
+    const pub = room.publish('message', 'x');
+    conn.reply((await conn.next('publish')).corr, ack(1n));
+    await pub;
+    expect(room.messages.getSnapshot()).toEqual([]);
+    const lease = room.messages.open();
+    expect(lease.getSnapshot()).toEqual([]);
+    expect(c.diagnostics().viewLeases).toBe(1);
+    lease.dispose();
+    expect(c.diagnostics()).toEqual(baseline);
+  });
+
   it('shows a send as pending, then sent, and replaces it with the delivered copy in place', async () => {
     const { c, conn } = await connected();
     const room = c.topic<{ message: { text: string } }>('chat/45');
@@ -1017,6 +1162,7 @@ describe('topic views', () => {
     conn.reply(f.corr, ack(1n, 5n));
     await p;
     expect(room.messages.getSnapshot()).toMatchObject([{ status: 'sent', pending: false, id: `${EPOCH}:1`, uid: '00000000000000000000000000000005' }]);
+    expect(room.messages.getSnapshot()[0]!.retry).toBeUndefined();
     conn.reply(0n, {
       type: 'deliver',
       topicId: 9n,
@@ -1039,6 +1185,7 @@ describe('topic views', () => {
   it('keeps one copy of a send whose delivered copy arrives before its receipt', async () => {
     const { c, conn } = await connected();
     const room = c.topic<{ message: { text: string } }>('chat/45');
+    room.messages.open();
     room.subscribe();
     const s = await conn.next('subscribe');
     conn.reply(s.corr, { type: 'subAck', topicId: 9n, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [] });
@@ -1066,6 +1213,7 @@ describe('topic views', () => {
   it('marks a failed send and retries it with the same idempotency key', async () => {
     const { c, conn } = await connected();
     const room = c.topic('chat/45');
+    room.messages.open();
     const p = room.publish('message', 'x').catch((e: RealtimeError) => e);
     const f = await conn.next('publish');
     conn.reply(f.corr, { type: 'opError', code: Code.Forbidden, message: 'no', retryAfterMs: 0, topicId: 0n });
@@ -1079,12 +1227,14 @@ describe('topic views', () => {
     conn.reply(f2.corr, ack(3n));
     await again;
     expect(room.messages.getSnapshot()[0]!.status).toBe('sent');
+    expect(room.messages.getSnapshot()[0]!.retry).toBeUndefined();
   });
 
   it('keeps signal views current while an application handler is blocked', async () => {
     const { c, conn } = await connected({ signalTtlMs: 100 });
     const room = c.topic('chat/blocked');
     const typing = room.values('typing');
+    typing.open();
     let release!: () => void;
     const blocked = new Promise<void>((resolve) => { release = resolve; });
     let started = false;
@@ -1145,6 +1295,7 @@ describe('topic views', () => {
         event(9n, 0n, 0n, 'expired', { delivery: DeliveryClass.Ephemeral, publisher: 'expired', expiresAtMs: serverTimeMs }),
       ] });
     const values = room.values();
+    values.open();
     await until(() => values.has('long'));
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(values.has('long')).toBe(true);
@@ -1155,6 +1306,9 @@ describe('topic views', () => {
   it('keeps values per event name and expires signals after the TTL', async () => {
     const { c, conn } = await connected({ signalTtlMs: 60 });
     const room = c.topic('chat/45');
+    room.values().open();
+    room.values('location').open();
+    room.values('read').open();
     room.subscribe();
     const s = await conn.next('subscribe');
     conn.reply(s.corr, {
@@ -1166,6 +1320,7 @@ describe('topic views', () => {
       deliveries: [DeliveryClass.Durable, DeliveryClass.LastValue, DeliveryClass.Ephemeral],
     });
     const typing = room.values('typing');
+    typing.open();
     let typingChanges = 0;
     typing.subscribe(() => typingChanges++);
     // Subscribed before the delivery, so the 60 ms signal cannot expire unseen.
@@ -1210,6 +1365,7 @@ describe('topic views', () => {
     snapshot(1n, [finite, indefinite, expired], clock);
     // Snapshots are applied synchronously: the view is created after this one.
     const typing = room.values('typing');
+    typing.open();
     expect([...typing.keys()].sort()).toEqual(['alice', 'bob']);
     await whenView(typing, () => !typing.has('alice'), 'authoritative expiry');
     expect(typing.has('bob')).toBe(true);
@@ -1252,6 +1408,25 @@ describe('topic sets', () => {
     expect(failed).toEqual([{ topic: 'chat/7', error: expect.objectContaining({ code: Code.Forbidden }) }]);
   });
 
+  it('continues set iteration when one member ends', async () => {
+    const { c, conn } = await connected();
+    const sub = c.topic(['chat/s1', 'chat/s2']).subscribe();
+    const a = await conn.next('subscribe'), b = await conn.next('subscribe');
+    conn.reply(a.corr, subAck(1n)); conn.reply(b.corr, subAck(2n));
+    await sub.ready;
+    const errors: Error[] = [];
+    sub.on('error', (err) => errors.push(err));
+    const iterator = sub[Symbol.asyncIterator]();
+    const next = iterator.next();
+    conn.reply(0n, { type: 'subEnded', topicId: 1n, code: Code.Forbidden, message: 'ended' });
+    conn.reply(0n, { type: 'deliver', topicId: 2n, delivery: DeliveryClass.Durable, replayed: false, events: [event(2n, EPOCH, 1n, 'still active')] });
+    expect((await next).value.data).toBe('still active');
+    await until(() => errors.length === 1);
+    expect(errors[0]).toMatchObject({ code: Code.Forbidden });
+    await sub.unsubscribe();
+    expect((await iterator.next()).done).toBe(true);
+  });
+
   it('rejects ready with strict: true when a topic fails', async () => {
     const { c, conn } = await connected();
     const sub = c.topic(['a/1', 'a/2']).subscribe({ strict: true });
@@ -1280,7 +1455,8 @@ describe('topic sets', () => {
     const u = await conn.next('unsubscribe');
     expect(u.msg.topic).toEqual({ id: 1n });
     expect(sub.topics).toEqual(['chat/b']);
-    expect(inbox.get('chat/b')).toBe(c.topic('chat/b'));
+    expect(inbox.get('chat/b').name).toBe(c.topic('chat/b').name);
+    expect(inbox.get('chat/b')).not.toBe(c.topic('chat/b'));
   });
 
   it('fails topics beyond limits.maxSubscriptions locally, before sending', async () => {
@@ -1505,6 +1681,23 @@ describe('persistent outbox', () => {
 });
 
 describe('message cache', () => {
+  it('flushes a just-delivered cached message before closing', async () => {
+    const store = { ...memoryStore(), persistent: true };
+    const fake = new FakeStreamTransport();
+    const c = client(fake, { store });
+    const conn = await fake.nextConn();
+    await conn.welcome(); await c.connect();
+    const room = c.topic('chat/flush');
+    room.messages.open();
+    const sub = room.subscribe();
+    const s = await conn.next('subscribe');
+    conn.reply(s.corr, { type: 'subAck', topicId: 9n, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [] });
+    await sub.ready;
+    conn.reply(0n, { type: 'deliver', topicId: 9n, delivery: DeliveryClass.Durable, replayed: false, events: [event(9n, EPOCH, 1n, 'cached')] });
+    await until(() => room.messages.getSnapshot().length === 1);
+    await c.close();
+    expect(await store.get(`fw/${DEV_SEGMENT}/alice/m/chat%2Fflush`)).toContain('Y2FjaGVk');
+  });
   it('renders cached messages and values on reload, then confirms them when the node answers', async () => {
     const store = { ...memoryStore(), persistent: true };
     const fake = new FakeStreamTransport();
@@ -1512,6 +1705,7 @@ describe('message cache', () => {
     const conn = await fake.nextConn();
     await conn.welcome();
     await first.connect();
+    first.topic('chat/45').messages.open();
     first.topic('chat/45').subscribe();
     const s = await conn.next('subscribe');
     conn.reply(s.corr, {
@@ -1542,6 +1736,9 @@ describe('message cache', () => {
     const fake2 = new FakeStreamTransport();
     const second = client(fake2, { store });
     const room = second.topic('chat/45');
+    room.messages.open();
+    room.values('typing').open();
+    room.values('read').open();
     room.subscribe();
     await until(() => room.messages.getSnapshot().length === 2);
     expect(room.messages.getSnapshot().map((m) => [m.data, m.fromCache])).toEqual([
@@ -1629,7 +1826,8 @@ describe('defineTopic', () => {
     await conn.welcome();
     await c.connect();
     const room = chatRoom.open(c, { room: '45' });
-    expect(room).toBe(c.topic('chat/45'));
+    expect(room.name).toBe(c.topic('chat/45').name);
+    expect(room).not.toBe(c.topic('chat/45'));
     await expect(room.publish('typing', { on: true })).resolves.toBeUndefined();
     room.publish('read', { upTo: 'x' }).catch(() => {});
     const [typing, read] = [await conn.next('publish'), await conn.next('publish')];
@@ -1750,6 +1948,7 @@ describe('http long-poll', () => {
     await c.connect();
     const room = c.topic('chat/server-expiry');
     const values = room.values();
+    values.open();
     await room.subscribe().ready;
     await until(() => values.has('long'));
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -1790,6 +1989,7 @@ describe('http long-poll', () => {
     clients.push(c);
     await c.connect();
     const room = c.topic('rooms/1');
+    room.values('read').open();
     await room.subscribe().ready;
     await until(() => bodies.length >= 3);
     expect(room.values('read').get('bob')?.data).toBe('m1');
@@ -1836,6 +2036,8 @@ describe('http long-poll', () => {
     clients.push(c);
     await c.connect();
     const room = c.topic('rooms/1');
+    room.values('read').open();
+    room.values().open();
     const streams: string[] = [];
     const snapshots: Message[][] = [];
     const sub = room.subscribe((m) => { if (m.delivery === 'stream') streams.push(String(m.data)); }, { from: 'oldest' });
@@ -1899,6 +2101,8 @@ describe('http long-poll', () => {
     clients.push(c);
     await c.connect();
     const room = c.topic('rooms/1');
+    room.values('typing').open();
+    room.values('read').open();
     const narrow: string[] = [];
     const wide: string[] = [];
     await room.subscribe((m) => { if (m.delivery === 'stream') narrow.push(String(m.data)); }, { types: [initial], from: 'oldest' }).ready;
@@ -2275,6 +2479,7 @@ describe('node restart', () => {
       ...opts,
     });
     await c.connect();
+    c.topic(ONLINE).values().open();
     const online = c.topic(ONLINE).subscribe();
     const chat = c.topic(CHAT).subscribe();
     await Promise.all([online.ready, chat.ready]);

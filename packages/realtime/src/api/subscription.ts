@@ -9,10 +9,11 @@ import {
 } from '../engine';
 import type { Cursor } from '../shared/cursor';
 import { Emitter } from '../shared/emitter';
-import type { RealtimeError } from '../shared/errors';
+import { Code } from '../shared/codes';
+import { RealtimeError } from '../shared/errors';
 import { deliveryName, gapReasonName, toMessage } from './message';
+import { AsyncInbox } from './inbox';
 import type { Delivery, GapEvent, Message, MessageHandler, SubscriptionStatus } from './types';
-import type { TopicViews } from './views';
 
 export type SubscriptionEvents<M> = {
   /** Every event, after the handler ran. */
@@ -47,21 +48,18 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   private allowed: readonly DeliveryClass[] = [];
   private topicClass = DeliveryClass.Unspecified;
   private readonly events?: ReadonlySet<string>;
-  private attached = false;
   private cursorValue?: Cursor;
   private resolveReady!: () => void;
   private rejectReady!: (e: RealtimeError) => void;
   private readonly entry: TopicEntry;
-  /** @internal Shared callback identity allows the registry to refresh a view once. */
-  readonly onValuesChanged?: () => void;
+  private readonly inboxes = new Set<AsyncInbox<M>>();
 
   constructor(
     readonly topic: string,
     private readonly engine: Engine,
     spec: Parameters<Engine['subscribe']>[1],
-    private readonly handler: MessageHandler<M> | undefined,
+    private handler: MessageHandler<M> | undefined,
     filter: SubscriptionFilter = {},
-    private readonly views?: TopicViews,
   ) {
     super();
     this.types = filter.types?.length ? filter.types : undefined;
@@ -72,12 +70,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     });
     this.ready.catch(() => {}); // reported through `error` too; never unhandled
     this.onListenerError = (err) => engine.log.error('subscription listener threw', { topic, err });
-    this.onValuesChanged = views?.refreshValues;
     this.entry = engine.subscribe(topic, spec, this);
-    if (this.views) {
-      this.attached = true;
-      this.views.attach(this.entry);
-    }
   }
 
   get status(): SubscriptionStatus {
@@ -99,40 +92,25 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   async unsubscribe(): Promise<void> {
     if (this.isTerminal()) return;
     this.engine.unsubscribe(this.entry, this);
+    this.closeInboxes();
     this.setStatus('closed');
+    this.rejectReady(new RealtimeError(Code.Aborted, { topic: this.topic, message: 'subscription closed before ready', local: true }));
     this.removeAllListeners();
   }
 
-  /** `for await (const msg of sub)` — ends when the subscription does. */
+  /** Each iterator has an isolated bounded buffer. Overflow fails only that iterator. */
   async *[Symbol.asyncIterator](): AsyncIterator<M> {
-    const queue: M[] = [];
-    let wake: (() => void) | undefined;
-    let done = this.isTerminal();
-    const offs = [
-      this.on('message', (m) => {
-        queue.push(m);
-        wake?.();
-      }),
-      this.on('status', (s) => {
-        if (s === 'failed' || s === 'ended' || s === 'closed') {
-          done = true;
-          wake?.();
-        }
-      }),
-    ];
-    try {
-      while (true) {
-        if (queue.length > 0) {
-          yield queue.shift()!;
-          continue;
-        }
-        if (done) return;
-        await new Promise<void>((r) => (wake = r));
-        wake = undefined;
-      }
-    } finally {
-      for (const off of offs) off();
-    }
+    if (this.isTerminal()) return;
+    if (this.inboxes.size >= 16) throw new RealtimeError(Code.QueueFull, { topic: this.topic, local: true, message: 'too many iterators' });
+    const inbox = new AsyncInbox<M>(this.engine.iteratorBudget);
+    this.inboxes.add(inbox);
+    try { yield* inbox.iterate(); }
+    finally { this.inboxes.delete(inbox); inbox.close(); }
+  }
+
+  private closeInboxes(error?: Error): void {
+    for (const inbox of this.inboxes) inbox.close(error);
+    this.inboxes.clear();
   }
 
   // ------------------------------------------------- TopicListener (layer 2)
@@ -142,7 +120,6 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     if (this.isTerminal()) return;
     this.allowed = info.deliveries;
     this.topicClass = info.deliveryClass;
-    this.views?.confirmCached();
     this.setStatus('active');
     this.resolveReady();
   }
@@ -151,9 +128,9 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   async onEvent(d: DeliveredEvent): Promise<void> {
     if (this.isTerminal() || !this.wants(d)) return;
     const m = toMessage(d) as M;
-    // Signal views are refreshed by the registry, not by potentially blocked handlers.
-    if (d.delivery !== DeliveryClass.Ephemeral) this.views?.ingest(m);
     await this.deliver(m);
+    if (this.isTerminal()) return;
+    for (const inbox of this.inboxes) if (!inbox.offer(m, m.payload.byteLength + 256)) this.inboxes.delete(inbox);
     if (m.cursor) this.cursorValue = m.cursor;
     this.emit('message', m);
   }
@@ -162,9 +139,11 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   async onSnapshot(events: DeliveredEvent[]): Promise<void> {
     if (this.isTerminal()) return;
     const messages = events.filter((d) => this.wants(d)).map((d) => toMessage(d) as M);
-    this.views?.refreshValues();
-    for (const m of messages) await this.deliver(m);
-    this.emit('snapshot', messages);
+    for (const m of messages) {
+      if (this.isTerminal()) return;
+      await this.deliver(m);
+    }
+    if (!this.isTerminal()) this.emit('snapshot', messages);
   }
 
   /** @internal */
@@ -180,13 +159,6 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     });
   }
 
-  /** @internal What an earlier page load cached: shown in the topic's views, not handed to the handler. */
-  onCached(events: DeliveredEvent[]): void {
-    if (this.isTerminal() || !this.views) return;
-    for (const d of events) if (this.wants(d) && !d.fromSnapshot) this.views.ingest(toMessage(d));
-    this.views.refreshValues();
-  }
-
   /** @internal */
   onResync(): void {
     if (this.statusValue === 'active') this.setStatus('resyncing');
@@ -195,18 +167,23 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   /** @internal */
   onFailed(err: RealtimeError): void {
     if (this.isTerminal()) return;
+    // Surface loss explicitly; buffered items are dropped, so resume from the last consumed cursor.
+    this.closeInboxes(err);
     this.setStatus('failed');
     this.rejectReady(err);
     if (this.listenerCount('error') > 0) this.emit('error', err);
     else this.engine.log.warn('subscription failed', { topic: this.topic, code: err.codeName, reason: err.message });
+    this.removeAllListeners();
   }
 
   /** @internal */
   onEnded(err: RealtimeError): void {
     if (this.isTerminal()) return;
+    this.closeInboxes(err.local && (err.code === Code.ClientClosed || err.code === Code.IdentityChanged) ? undefined : err);
     this.setStatus('ended');
     this.rejectReady(err);
     this.emit('ended', err);
+    this.removeAllListeners();
   }
 
   private wants(d: DeliveredEvent): boolean {
@@ -218,6 +195,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     try {
       await this.handler(m);
     } catch (err) {
+      if (this.isTerminal()) return;
       if (this.listenerCount('error') > 0) this.emit('error', err as Error);
       else this.engine.log.error('message handler threw', { topic: this.topic, err });
     }
@@ -230,9 +208,8 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   private setStatus(s: SubscriptionStatus): void {
     if (this.statusValue === s) return;
     this.statusValue = s;
-    if (this.attached && this.isTerminal()) {
-      this.attached = false;
-      this.views?.detach(this.entry);
+    if (this.isTerminal()) {
+      this.handler = undefined;
     }
     this.emit('status', s);
   }

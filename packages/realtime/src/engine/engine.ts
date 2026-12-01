@@ -69,7 +69,10 @@ export interface EngineConfig {
   pongTimeoutMs: number;
   cursorAckIntervalMs: number;
   offlineQueueMax: number;
+  pendingPublishMax?: number;
+  pendingPublishBytes?: number;
   signalTtlMs?: number;
+  inbound?: import('./subscriptions').InboundLimits;
   /** The local store port (memory unless an adapter is given). */
   store: Store;
   /** Outbox entries older than this are never resent (the node's idempotency window). */
@@ -107,6 +110,10 @@ export type EngineEvents = {
   flow: (state: FlowState, retryAfterMs: number) => void;
   /** Every event delivered on any topic (for `client.on`). */
   delivered: (e: DeliveredEvent) => void;
+  viewValuesChanged: (name: string) => void;
+  viewActive: (name: string) => void;
+  viewCached: (name: string, events: DeliveredEvent[], active: boolean) => void;
+  viewReset: (closed: boolean) => void;
   /** A publish restored from the outbox after a reload settled (`error` set when it failed or was too old). */
   outboxSettled: (topic: string, error?: RealtimeError) => void;
   /** `updateToken()` switched identity: the old identity's local data must go. */
@@ -125,6 +132,8 @@ interface Decision {
  */
 export class Engine extends Emitter<EngineEvents> implements SessionHost {
   readonly registry: SubscriptionRegistry;
+  /** Shared client-wide budget for public async iterators. */
+  readonly iteratorBudget: import('../api/inbox').IteratorBudget = { bytes: 0, count: 0, owners: new Set() };
   readonly publishes: PublishQueue;
   readonly tokens: TokenManager;
   /** The local store, under the current segment/identity scope. */
@@ -147,6 +156,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
   private downSince?: number;
   /** The current session is being replaced by a WebSocket one (not a failure). */
   private switching = false;
+  private changingIdentity = false;
   private wsProbe?: ReturnType<typeof setTimeout>;
   private readonly restoredScopes = new Set<string>();
   private readonly stopController = new AbortController();
@@ -172,16 +182,21 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.registry = new SubscriptionRegistry({
       cursorStore: this.store.cursors(),
       signalTtlMs: cfg.signalTtlMs,
+      inbound: cfg.inbound,
       logger: cfg.logger,
       onChange: () => this.session?.syncSubscriptions(),
       observe: (d) => this.emit('delivered', d),
+      valuesChanged: (name) => this.emit('viewValuesChanged', name),
+      viewActive: (name) => this.emit('viewActive', name),
+      viewCached: (name, events, active) => this.emit('viewCached', name, events, active),
       cache: cfg.cache ? new MessageCache(this.store, cfg.cache, cfg.logger, cfg.cipher) : undefined,
     });
     this.publishes = new PublishQueue(
       {
-        canSend: () => this.stateValue === 'connected' && !!this.session,
+        canSend: () => !this.changingIdentity && this.stateValue === 'connected' && !!this.session,
         send: (items) => this.session?.sendPublishes(items),
         refusal: () => {
+          if (this.changingIdentity) return localError(Code.IdentityChanged, 'identity changing');
           if (this.stateValue === 'failed') return this.fatalError;
           if (this.stateValue === 'offline') return localError(Code.NotConnected, 'offline');
           return undefined;
@@ -189,6 +204,8 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
       },
       {
         maxQueued: cfg.offlineQueueMax,
+        maxPending: cfg.pendingPublishMax,
+        maxPendingBytes: cfg.pendingPublishBytes,
         timeoutMs: cfg.publishTimeoutMs,
         retries: cfg.publishRetries,
         logger: cfg.logger,
@@ -293,9 +310,9 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
   /** Closes the connection for good. Pending publishes reject with `ClientClosed`. */
   /** Closes the connection for good; with `clear`, also wipes this identity's local data. */
   async close(opts: { clear?: boolean } = {}): Promise<void> {
-    if (opts.clear) await this.store.wipe();
     if (this.closedForGood) {
       await this.loop;
+      if (opts.clear) await this.store.wipe();
       return;
     }
     this.stopped = true;
@@ -309,8 +326,17 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.removeWakeListeners();
     this.publishes.close(err);
     this.registry.close(err);
+    this.emit('viewReset', true);
     this.setState('closed');
     this.rejectWaiters(err);
+    if (this.store.prefix !== undefined) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([this.registry.flushCache(), new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_000); })]);
+      } finally { clearTimeout(timer); }
+    }
+    this.registry.resetCache();
+    if (opts.clear) await this.store.wipe();
     await this.loop;
   }
 
@@ -329,6 +355,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     if (this.tokens.isRevoked(token) || (this.revocationBlocked && token === this.tokens.current)) {
       throw this.fatalError?.code === Code.AuthRevoked ? this.fatalError : new RealtimeError(Code.AuthRevoked);
     }
+    if (this.changingIdentity) throw localError(Code.IdentityChanged, 'identity changing');
     const claims = peekJwt(token);
     const info = this.sessionInfo;
     const segment = info?.segmentId ?? peekJwt(this.tokens.current ?? '').seg;
@@ -360,18 +387,30 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     }
     this.log.info('identity changed; reconnecting');
     const err = localError(Code.IdentityChanged, 'the token is for another identity');
-    this.publishes.rejectAll(err);
-    this.registry.close(err);
-    // One user never sees another's cache on a shared device.
-    const old = this.store.prefix;
-    this.store.unsetScope();
-    await this.store.wipe(old);
-    this.scopeFromToken(token);
-    this.emit('identityChanged', previous, claims.sub);
-    if (this.session && this.stateValue === 'connected') {
-      this.switching = true;
-      this.session.close(Code.Ok, 'identity changed');
+    this.changingIdentity = true;
+    try {
+      this.publishes.rejectAll(err);
+      this.registry.close(err);
+      this.registry.resetCache();
+      this.restoredScopes.clear();
+      this.emit('viewReset', false);
+      // One user never sees another's cache on a shared device.
+      const old = this.store.prefix;
+      this.store.unsetScope();
+      await this.store.wipe(old);
+      if (this.closedForGood) throw localError(Code.ClientClosed, 'client closed');
+      this.scopeFromToken(token);
+      if (this.session && this.stateValue === 'connected') {
+        this.switching = true;
+        this.session.close(Code.Ok, 'identity changed');
+      }
+    } catch (cause) {
+      this.fail(localError(Code.IdentityChanged, 'identity transition failed'));
+      throw cause;
+    } finally {
+      this.changingIdentity = false;
     }
+    this.emit('identityChanged', previous, claims.sub);
   }
 
   /**
@@ -391,6 +430,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
       return;
     }
     for (const item of items) {
+      if (scope !== this.store.prefix || this.closedForGood) return;
       if (this.publishes.ownsOutboxKey(item.key)) continue;
       if (Date.now() - item.createdAt > this.cfg.outboxMaxAgeMs) {
         await outbox.remove(item.key);
@@ -443,8 +483,8 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
   }
 
   subscribe(topic: string, spec: SubscribeSpec, listener: TopicListener): TopicEntry {
-    if (this.closedForGood) {
-      const err = this.fatalError ?? localError(Code.ClientClosed, 'client closed');
+    if (this.closedForGood || this.changingIdentity) {
+      const err = this.changingIdentity ? localError(Code.IdentityChanged, 'identity changing') : this.fatalError ?? localError(Code.ClientClosed, 'client closed');
       const entry = new TopicEntry(topic, spec, this.store.cursors(), this.log);
       entry.removed = true;
       queueMicrotask(() => listener.onEnded(err));

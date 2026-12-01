@@ -1,4 +1,4 @@
-import { type DeliveredEvent, Engine, peekJwt } from '../engine';
+import { type DeliveredEvent, DeliveryClass, Engine, peekJwt } from '../engine';
 import { Code } from '../shared/codes';
 import { RealtimeError, localError } from '../shared/errors';
 import { assertTopic, topicMatches } from '../shared/topic';
@@ -10,7 +10,8 @@ import { toMessage } from './message';
 import type { Subscription } from './subscription';
 import { Topic } from './topic';
 import { TopicSet } from './topic-set';
-import type { CloseOptions, ConnectOptions, Connection, Delivery, EventFilter, EventMap, LiveView, Message, Session, TokenSource } from './types';
+import { ViewRegistry } from './views';
+import type { CloseOptions, ConnectOptions, Connection, Delivery, EventFilter, EventMap, LiveView, Message, ResourceDiagnostics, Session, TokenSource } from './types';
 
 /** Welcome feature announcing personal `$user/{identity}` topics. */
 export const USER_TOPICS_FEATURE = 'user-topics';
@@ -44,7 +45,7 @@ export class Realtime {
   private readonly engine: Engine;
   private readonly opts: ResolvedOptions;
   private readonly conn: RealtimeConnection;
-  private readonly topics = new Map<string, Topic>();
+  private readonly views: ViewRegistry;
   private readonly sessionLive: Live<Session | null>;
   private readonly observers = new Set<{ filter: EventFilter; handler: (e: Message) => void }>();
   private userTopic?: { name: string; sub: Subscription };
@@ -52,6 +53,7 @@ export class Realtime {
   constructor(options: RealtimeOptions) {
     this.opts = resolveOptions(options);
     this.engine = new Engine(this.opts.engine);
+    this.views = new ViewRegistry(this.engine);
     this.conn = new RealtimeConnection(this.engine);
     this.connection = this.conn;
     this.sessionLive = new Live<Session | null>(null, (err) => this.engine.log.error('session listener threw', { err }));
@@ -62,6 +64,15 @@ export class Realtime {
       this.followUserTopic();
     });
     this.engine.on('delivered', (d) => this.observe(d));
+    this.engine.on('viewValuesChanged', (name) => this.views.get(name)?.refreshValues());
+    this.engine.on('viewActive', (name) => this.views.get(name)?.confirmCached());
+    this.engine.on('viewCached', (name, events, active) => {
+      const view = this.views.get(name);
+      if (!view?.hasMessages) return;
+      for (const d of events) if (d.delivery === DeliveryClass.Durable && !d.fromSnapshot) view.ingest(toMessage(d));
+      if (active) view.confirmCached();
+    });
+    this.engine.on('viewReset', (closed) => this.views.clear(closed));
     this.engine.on('outboxSettled', (topic, err) => {
       if (err) this.conn.report(err.withTopic(topic));
     });
@@ -95,6 +106,30 @@ export class Realtime {
   /** Who this client is, once connected; null before. Kept up to date across token refreshes. */
   get session(): Session | null {
     return this.sessionLive.getSnapshot();
+  }
+
+  /** Local, payload-free resource counts. No network request is made. */
+  diagnostics(): ResourceDiagnostics {
+    const entries = this.engine.registry.entries();
+    let subscriptions = 0, kvValues = 0, signalValues = 0;
+    for (const entry of entries) {
+      subscriptions += entry.listeners.size;
+      for (const values of entry.kv.values()) kvValues += values.size;
+      for (const values of entry.signals.values()) signalValues += values.size;
+    }
+    return {
+      activeTopics: entries.length, subscriptions, kvValues, signalValues,
+      inboundCount: this.engine.registry.inboundCount,
+      inboundBytes: this.engine.registry.inboundBytes,
+      retainedStateBytes: this.engine.registry.retainedStateBytes,
+      cacheTopics: this.engine.registry.cacheTopics,
+      cacheBytes: this.engine.registry.cacheBytes,
+      inactiveCursors: this.engine.store.inactiveCursorCount,
+      viewMessageBytes: this.views.messageBytes,
+      pendingPublishes: this.engine.publishes.size,
+      pendingPublishBytes: this.engine.publishes.bytes,
+      ...this.views.counts(),
+    };
   }
 
   /** `Date.now()` corrected by the clock offset measured to the node. */
@@ -165,13 +200,8 @@ export class Realtime {
   }
 
   private single<E extends EventMap>(name: string): Topic<E> {
-    let t = this.topics.get(name);
-    if (!t) {
-      assertTopic(name, this.engine.limits.maxTopicBytes, true);
-      t = new Topic(name, this.engine, this.opts.signalTtlMs);
-      this.topics.set(name, t);
-    }
-    return t as unknown as Topic<E>;
+    assertTopic(name, this.engine.limits.maxTopicBytes, true);
+    return new Topic<E>(name, this.engine, this.views);
   }
 
   /** A string token can be checked before anything is sent. */
@@ -182,8 +212,10 @@ export class Realtime {
   }
 
   private observe(d: DeliveredEvent): void {
-    if (this.observers.size === 0) return;
+    const view = d.delivery === DeliveryClass.Durable ? this.views.get(d.topic) : undefined;
+    if (!view?.hasMessages && this.observers.size === 0) return;
     const m = toMessage(d);
+    view?.ingest(m);
     const me = this.session?.identity;
     for (const { filter, handler } of [...this.observers]) {
       if (!matches(filter, m, me)) continue;

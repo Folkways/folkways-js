@@ -6,11 +6,12 @@ import { mintToken } from '../../test/support/token';
 import { Code } from '../shared/codes';
 import { RealtimeError, localError } from '../shared/errors';
 import { silentLogger } from '../shared/logger';
-import { AckMode, DeliveryClass, FlowAction, OnGap, StartAt } from '../transport';
+import { AckMode, DeliveryClass, FlowAction, GapReason, OnGap, StartAt } from '../transport';
 import { Backoff, PollPacer } from './backoff';
 import { memoryCursorStore } from './cursor-store';
 import { Outbox } from './outbox';
 import { KEYS, ScopedStore, memoryStore, scopePrefix } from './store';
+import { MessageCache } from './cache';
 import { packetize } from './packets';
 import { httpReachable } from './poll-session';
 import { TransportError } from '../transport';
@@ -256,6 +257,20 @@ describe('TokenManager', () => {
 });
 
 describe('ScopedStore', () => {
+  it('keeps active cursors while bounding inactive cursor history', async () => {
+    const raw = memoryStore();
+    const s = new ScopedStore(raw, silentLogger);
+    s.setScope('fw/s/u/');
+    const cursors = s.cursors();
+    cursors.retain?.('active');
+    await cursors.set('active', { epoch: 1n, seq: 1n });
+    for (let i = 0; i < 1100; i++) await cursors.set('t/' + i, { epoch: 1n, seq: 1n });
+    expect(s.inactiveCursorCount).toBe(1024);
+    expect(await cursors.get('active')).toEqual({ epoch: 1n, seq: 1n });
+    expect(await cursors.get('t/0')).toBeUndefined();
+    expect((await raw.keys('fw/s/u/c/')).length).toBe(1025);
+  });
+
   it('waits for the scope, keeps cursors forward-only and prunes topics no longer granted', async () => {
     const raw = memoryStore();
     const s = new ScopedStore(raw, silentLogger);
@@ -274,6 +289,26 @@ describe('ScopedStore', () => {
     expect(scopePrefix('seg', undefined, true)).toBe('fw/seg/~anon/');
     await s.wipe();
     expect(await raw.keys('fw/')).toEqual([]);
+  });
+});
+
+describe('MessageCache', () => {
+  it('deletes evicted persisted cache topics without touching cursors or outbox', async () => {
+    const raw = { ...memoryStore(), persistent: true };
+    const scoped = new ScopedStore(raw, silentLogger);
+    scoped.setScope('fw/s/u/');
+    const cache = new MessageCache(scoped, { messagesPerTopic: 100, maxBytes: 4000 }, silentLogger);
+    await raw.set('fw/s/u/c/keep', '1:1');
+    await raw.set('fw/s/u/o/keep', 'pending');
+    for (let i = 0; i < 20; i++) {
+      cache.addMessage('chat/' + i, event(1n, 1n, 1n, 'x'.repeat(700)));
+      await cache.flush();
+    }
+    const keys = await raw.keys('fw/s/u/m/');
+    expect(keys.length).toBeLessThan(10);
+    expect(await raw.get('fw/s/u/c/keep')).toBe('1:1');
+    expect(await raw.get('fw/s/u/o/keep')).toBe('pending');
+    cache.reset();
   });
 });
 
@@ -325,7 +360,7 @@ describe('packetize', () => {
 describe('PublishQueue', () => {
   const body = { topic: { name: 't/x' }, payload: new Uint8Array(1), ack: AckMode.Accepted };
 
-  function queue(opts: { online?: boolean; maxQueued?: number; timeoutMs?: number } = {}) {
+  function queue(opts: { online?: boolean; maxQueued?: number; maxPending?: number; maxPendingBytes?: number; timeoutMs?: number } = {}) {
     const sent: OutboundPublish[][] = [];
     const flows: string[] = [];
     let online = opts.online ?? true;
@@ -333,6 +368,8 @@ describe('PublishQueue', () => {
       { canSend: () => online, send: (items) => sent.push(items), refusal: () => undefined },
       {
         maxQueued: opts.maxQueued ?? 10,
+        maxPending: opts.maxPending,
+        maxPendingBytes: opts.maxPendingBytes,
         timeoutMs: opts.timeoutMs ?? 1_000,
         retries: 2,
         logger: silentLogger,
@@ -363,6 +400,43 @@ describe('PublishQueue', () => {
     q.sessionLost();
     q.flush();
     expect(sent[1]!.map((p) => p.id)).toEqual(sent[0]!.map((p) => p.id));
+  });
+
+  it('bounds connected, in-flight and queued publishes and frees capacity after settlement', async () => {
+    const { q, sent } = queue({ maxPending: 1 });
+    const first = q.submit('t/x', body, true);
+    await Promise.resolve();
+    expect(sent[0]).toHaveLength(1);
+    await expect(q.submit('t/x', body, true)).rejects.toMatchObject({ code: Code.QueueFull });
+    await expect(q.submit('t/x', body, false)).resolves.toBeUndefined();
+    q.acked(sent[0]![0]!, ack);
+    await first;
+    expect(q.bytes).toBe(0);
+    const second = q.submit('t/x', body, true);
+    await Promise.resolve();
+    q.acked(sent[1]![0]!, ack);
+    await second;
+    expect(q.size).toBe(0);
+  });
+
+  it('accounts for backing allocations, and releases the byte budget on timeout', async () => {
+    const { q } = queue({ online: false, maxPendingBytes: 1024, timeoutMs: 20 });
+    const data = { ...body, payload: new Uint8Array(700) };
+    const first = q.submit('t/x', data, true);
+    await expect(q.submit('t/x', data, true)).rejects.toMatchObject({ code: Code.QueueFull });
+    await expect(q.submit('t/x', { ...body, payload: new Uint8Array(2048).subarray(0, 1) }, true)).rejects.toMatchObject({ code: Code.QueueFull });
+    await expect(first).rejects.toMatchObject({ code: Code.Timeout });
+    expect(q.bytes).toBe(0);
+  });
+
+  it('does not charge a tiny publish for an entire pooled backing buffer', async () => {
+    const { q, sent } = queue({ maxPendingBytes: 1024 });
+    const p = q.submit('t/x', { ...body, payload: new Uint8Array(8192).subarray(10, 11) }, true);
+    await Promise.resolve();
+    expect(sent[0]![0]!.body.payload.buffer.byteLength).toBe(1);
+    q.acked(sent[0]![0]!, ack);
+    await p;
+    expect(q.bytes).toBe(0);
   });
 
   it('bounds the offline queue and times out', async () => {
@@ -659,6 +733,100 @@ describe('SubscriptionRegistry', () => {
     expect(r.onSubscribeError(e, new RealtimeError(Code.Forbidden))).toBe(false);
     await e.chain;
     expect(calls).toEqual(['failed:Forbidden']);
+  });
+
+  it('fails explicitly on inbound overflow and releases queued work behind a blocked callback', async () => {
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    const { l, calls } = listener();
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    l.onEvent = () => blocked;
+    const e = r.add('chat/overflow', spec, l);
+    const deliver = (seq: bigint) => ({ topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, seq, 'x')] });
+    r.onDeliver(e, deliver(1n));
+    await Promise.resolve();
+    for (let i = 2; i <= 4200; i++) r.onDeliver(e, deliver(BigInt(i)));
+    expect(calls).toContain('failed:QueueFull');
+    expect(r.entries()).toHaveLength(0);
+    expect(r.inboundCount).toBe(1);
+    release();
+    await e.chain;
+    expect(r.inboundCount).toBe(0);
+    expect(r.inboundBytes).toBe(0);
+    expect(e.processed).toBeUndefined();
+  });
+
+  it('releases state bytes on overwrite, tombstone and terminal close', async () => {
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    const e = r.add('chat/state', spec, listener().l);
+    const deliver = (payload: string, tombstone = false) => r.onDeliver(e, {
+      topicId: 1n, delivery: DeliveryClass.LastValue, replayed: false,
+      events: [event(1n, 1n, 0n, payload, { key: 'a', tombstone })],
+    });
+    deliver('abc');
+    const before = r.retainedStateBytes;
+    expect(before).toBeGreaterThan(0);
+    deliver('abc');
+    expect(r.retainedStateBytes).toBe(before);
+    deliver('', true);
+    expect(r.retainedStateBytes).toBe(0);
+    deliver('xyz');
+    r.close(new RealtimeError(Code.ClientClosed));
+    expect(r.retainedStateBytes).toBe(0);
+    await e.chain;
+  });
+
+  it('isolates a healthy topic from a slow topic backlog', async () => {
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const slow = listener(), fast = listener();
+    slow.l.onEvent = () => gate;
+    const a = r.add('chat/a', spec, slow.l), b = r.add('chat/b', spec, fast.l);
+    const frame = (id: bigint, n: number) => ({ topicId: id, delivery: DeliveryClass.Durable, replayed: false, events: [event(id, 1n, BigInt(n), 'x')] });
+    for (let n = 1; n <= 4095; n++) r.onDeliver(a, frame(1n, n));
+    r.onDeliver(b, frame(2n, 1)); r.onDeliver(b, frame(2n, 2));
+    await b.chain;
+    expect(fast.calls).toEqual(['event:1', 'event:2']);
+    r.onDeliver(a, frame(1n, 4096)); r.onDeliver(a, frame(1n, 4097));
+    expect(slow.calls).toContain('failed:QueueFull');
+    expect(r.get('chat/b')).toBe(b);
+    release();
+    await a.chain;
+  });
+
+  it('drains accepted events before server termination', async () => {
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    const { l, calls } = listener();
+    const e = r.add('chat/drain', spec, l);
+    r.onDeliver(e, { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, 1n, 'one'), event(1n, 1n, 2n, 'two'), event(1n, 1n, 3n, 'three')] });
+    r.onSubEnded(e, Code.Forbidden, 'ended');
+    await e.chain;
+    expect(calls).toEqual(['event:1', 'event:2', 'event:3', 'ended:Forbidden']);
+    expect(e.processed).toEqual({ epoch: 1n, seq: 3n });
+  });
+
+  it('drains accepted stream work before reporting a terminal gap', async () => {
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    const { l, calls } = listener();
+    const e = r.add('chat/gap', { ...spec, onGap: OnGap.Fail }, l);
+    r.onDeliver(e, { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, 1n, 'one'), event(1n, 1n, 2n, 'two')] });
+    expect(r.onGap(e, { topicId: 1n, reason: GapReason.EpochLost, resumed: false })).toBe(false);
+    await e.chain;
+    expect(calls).toEqual(['event:1', 'event:2', 'gap', 'failed:InvalidCursor']);
+    expect(e.processed).toEqual({ epoch: 1n, seq: 2n });
+  });
+
+  it('applies large presence snapshot chunks without consuming ordinary queue slots', async () => {
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    const { l, calls } = listener();
+    const e = r.add('$presence/chat', spec, l);
+    for (let chunk = 0; chunk < 5; chunk++) r.onSnapshot(e, { topicId: 1n, snapshotId: 1n, chunk, lastChunk: chunk === 4,
+      events: Array.from({ length: 1000 }, (_, i) => event(1n, 1n, 0n, 'x', { delivery: DeliveryClass.LastValue, key: String(chunk * 1000 + i) })) });
+    await e.chain;
+    expect(calls).toEqual(['snapshot:5000']);
+    expect(r.currentValues(e)).toHaveLength(5000);
+    expect(r.inboundCount).toBe(0);
   });
 
   it('runs callbacks in order and dedups by cursor across epochs', async () => {

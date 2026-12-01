@@ -33,6 +33,15 @@ jobs:
           node scripts/check-public-boundary.mjs source --strict
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      - name: Browser bundle comparison
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base_dir="$RUNNER_TEMP/sdk-base"
+          git worktree add --detach "$base_dir" "$BASE_SHA"
+          (cd "$base_dir" && pnpm install --frozen-lockfile && pnpm --filter @folkwaysio/realtime build)
+          node scripts/report-browser-size.mjs "$base_dir/packages/realtime/dist" packages/realtime/dist | tee -a "$GITHUB_STEP_SUMMARY"
       - run: pnpm lint
       - run: pnpm test
       - name: Type-check README examples

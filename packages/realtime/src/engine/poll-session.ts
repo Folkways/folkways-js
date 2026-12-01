@@ -252,26 +252,28 @@ export class PollSession implements Session {
     const backoff = new Backoff({ initialDelayMs: 500, maxDelayMs: 15_000 });
     while (!this.ended) {
       const { registry } = this.host;
-      if (registry.entries().length === 0) {
+      const entries = registry.entries();
+      if (entries.length === 0) {
         await this.waitForWork();
         continue;
       }
       try {
         let retryAfter = 0;
-        for (const e of registry.entries()) {
-          if (e.wire !== 'idle' && !e.retype) continue;
+        for (const e of entries) {
+          if ((e.wire !== 'idle' && !e.retype) || !registry.canPoll(e)) continue;
           if (!e.loaded) await e.loading;
           if (e.removed || this.ended) continue;
           retryAfter = Math.max(retryAfter, await this.probe(e));
         }
         // A filter may widen again while its probe is in flight. Finish that
         // expansion before building any ordinary delta poll for the topic.
-        if (registry.entries().some((e) => e.wire === 'active' && e.retype)) continue;
-        const active = registry.entries().filter((e) => e.wire === 'active');
+        const current = registry.entries();
+        if (current.some((e) => e.wire === 'active' && e.retype && registry.canPoll(e))) continue;
+        const active = current.filter((e) => e.wire === 'active' && !e.retype && registry.canPoll(e));
         if (active.length > 0 && !this.ended) {
           await this.longPoll(active);
-        } else if (retryAfter > 0 || registry.entries().every((e) => e.wire !== 'active')) {
-          await sleep(Math.max(retryAfter, 1_000), this.endController.signal);
+        } else {
+          await sleep(Math.max(retryAfter, current.some((e) => e.wire === 'active') ? 50 : 1_000), this.endController.signal);
         }
         backoff.reset();
       } catch (e) {
@@ -294,7 +296,7 @@ export class PollSession implements Session {
     try {
       frames = await this.call(
         '/v1/poll',
-        [{ corr: this.corr(), msg: { type: 'poll', poll: { topics: [body], maxEvents: this.opts.maxEvents, waitMs: 0 } } }],
+        [{ corr: this.corr(), msg: { type: 'poll', poll: { topics: [body], maxEvents: Math.min(this.opts.maxEvents, this.host.registry.pollCapacity(e)), waitMs: 0 } } }],
         this.endController.signal,
       );
     } catch (err) {
@@ -365,11 +367,12 @@ export class PollSession implements Session {
     const recheck = anyEmpty && this.recheckNext;
     const waitMs = recheck ? 0 : anyEmpty ? Math.min(this.opts.waitMs, this.opts.emptyStateRecheckMs) : this.opts.waitMs;
     const topics = group.map((e) => this.pollBody(e, recheck));
+    const maxEvents = group.reduce((n, e) => Math.min(n, this.host.registry.pollCapacity(e)), this.opts.maxEvents);
     const before = group.map((e) => ({ received: e.received, latest: e.latest, stateLatest: e.stateLatest }));
     const started = Date.now();
     const frames = await this.call(
       '/v1/poll',
-      [{ corr: this.corr(), msg: { type: 'poll', poll: { topics, maxEvents: this.opts.maxEvents, waitMs } } }],
+      [{ corr: this.corr(), msg: { type: 'poll', poll: { topics, maxEvents, waitMs } } }],
       signal,
     );
     if (anyEmpty) this.recheckNext = !recheck;

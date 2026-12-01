@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent } from 'react';
 import { defineTopic, type Message, type Realtime } from '@folkwaysio/realtime';
 import { nameOf, type SignIn } from './api';
 import { Avatar, Eyebrow, Wordmark } from './ui';
@@ -44,16 +44,20 @@ function people(presence: ReadonlyMap<string, Message>): Person[] {
 }
 
 export function Chat({ client, me, onSignOut }: { client: Realtime; me: SignIn; onSignOut: () => void }) {
-  const room = chatRoom.open(client, {});
-  const presenceTopic = client.topic(PRESENCE);
+  const room = useMemo(() => chatRoom.open(client, {}), [client]);
+  const presenceTopic = useMemo(() => client.topic(PRESENCE), [client]);
   // Every live connection of this identity, anywhere in the segment. Readable by its owner without any right.
-  const onlineTopic = client.topic(`$online/${me.identity}`);
+  const onlineTopic = useMemo(() => client.topic(`$online/${me.identity}`), [client, me.identity]);
 
   const messages = useSyncExternalStore(room.messages.subscribe, room.messages.getSnapshot);
-  const typingValues = useSyncExternalStore(room.values('typing').subscribe, room.values('typing').getSnapshot);
-  const readValues = useSyncExternalStore(room.values('read').subscribe, room.values('read').getSnapshot);
-  const presenceValues = useSyncExternalStore(presenceTopic.values().subscribe, presenceTopic.values().getSnapshot);
-  const onlineValues = useSyncExternalStore(onlineTopic.values().subscribe, onlineTopic.values().getSnapshot);
+  const typingView = useMemo(() => room.values('typing'), [room]);
+  const readView = useMemo(() => room.values('read'), [room]);
+  const presenceView = useMemo(() => presenceTopic.values(), [presenceTopic]);
+  const onlineView = useMemo(() => onlineTopic.values(), [onlineTopic]);
+  const typingValues = useSyncExternalStore(typingView.subscribe, typingView.getSnapshot);
+  const readValues = useSyncExternalStore(readView.subscribe, readView.getSnapshot);
+  const presenceValues = useSyncExternalStore(presenceView.subscribe, presenceView.getSnapshot);
+  const onlineValues = useSyncExternalStore(onlineView.subscribe, onlineView.getSnapshot);
   const { state, transport, error: connError } = useSyncExternalStore(client.connection.subscribe, client.connection.getSnapshot);
 
   const [draft, setDraft] = useState('');

@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import { decodeClientPacket, encodeServerPacket, event } from '../../../test/support/server-codec';
 import { Code } from '../../shared/codes';
+import { compactPayload } from '../../shared/compact-payload';
+import { Buffer } from 'node:buffer';
 import { RealtimeError } from '../../shared/errors';
 import { signalDeadlineFromPacket, signalNow } from '../../shared/signal-clock';
 import { decodeServerPacket, encodeClientPacket } from './codec';
@@ -153,6 +155,25 @@ describe('server packets', () => {
     { type: 'snapshot', topicId: 4n, snapshotId: 77n, chunk: 2, lastChunk: true, fence: { epoch: BIG, seq: 1n }, events: [ev] },
     { type: 'subEnded', topicId: 4n, code: Code.Forbidden, message: 'rights changed' },
   ];
+
+  it('detaches small retained payloads from large decoded packet backing buffers', () => {
+    const bytes = encodeServerPacket([{ corr: 0n, msg: {
+      type: 'deliver', topicId: 4n, delivery: DeliveryClass.Durable, replayed: false,
+      events: [event(4n, BIG, 1n, 'small'), event(4n, BIG, 2n, 'x'.repeat(16384))],
+    } }]);
+    for (const input of [bytes, Buffer.from(bytes)]) {
+      const msg = decodeServerPacket(input)[0]!.msg;
+      if (msg.type !== 'deliver') throw new Error('expected deliver');
+      const small = msg.events[0]!.payload;
+      expect(small.buffer.byteLength).toBeGreaterThan(16384);
+      const retained = compactPayload(small);
+      expect(retained.buffer.byteLength).toBe(small.byteLength);
+      expect(retained).toEqual(new Uint8Array(small));
+      expect(retained.buffer).not.toBe(small.buffer);
+    }
+    const compact = new Uint8Array(128);
+    expect(compactPayload(compact)).toBe(compact);
+  });
 
   it('decodes every server frame type', () => {
     const frames = msgs.map((msg, i) => ({ corr: BigInt(i), msg }));

@@ -2,6 +2,7 @@ import type { Engine } from '../engine';
 import { Code } from '../shared/codes';
 import { Emitter } from '../shared/emitter';
 import { RealtimeError } from '../shared/errors';
+import { AsyncInbox } from './inbox';
 import type { Subscription } from './subscription';
 import type { Topic } from './topic';
 import type {
@@ -43,7 +44,7 @@ export class SetSubscription<M = unknown> extends Emitter<SetSubscriptionEvents<
   readonly ready: Promise<SetReady>;
   private readonly subs = new Map<string, Subscription>();
   private closed = false;
-  private onClosed?: () => void;
+  private readonly inboxes = new Set<AsyncInbox<M>>();
 
   /** @internal */
   constructor(
@@ -76,32 +77,23 @@ export class SetSubscription<M = unknown> extends Emitter<SetSubscriptionEvents<
     this.set.detach(this);
     await Promise.all([...this.subs.values()].map((s) => s.unsubscribe()));
     this.subs.clear();
-    this.onClosed?.();
+    this.closeInboxes();
     this.removeAllListeners();
   }
 
-  /** `for await (const msg of sub)` — ends on `unsubscribe()`. */
+  /** Pull consumers have isolated bounded buffers. Member termination does not end iteration. */
   async *[Symbol.asyncIterator](): AsyncIterator<M> {
-    const queue: M[] = [];
-    let wake: (() => void) | undefined;
-    const off = this.on('message', (m) => {
-      queue.push(m);
-      wake?.();
-    });
-    this.onClosed = () => wake?.();
-    try {
-      while (true) {
-        if (queue.length > 0) {
-          yield queue.shift()!;
-          continue;
-        }
-        if (this.closed) return;
-        await new Promise<void>((r) => (wake = r));
-        wake = undefined;
-      }
-    } finally {
-      off();
-    }
+    if (this.closed) return;
+    if (this.inboxes.size >= 16) throw new RealtimeError(Code.QueueFull, { local: true, message: 'too many iterators' });
+    const inbox = new AsyncInbox<M>(this.engine.iteratorBudget);
+    this.inboxes.add(inbox);
+    try { yield* inbox.iterate(); }
+    finally { this.inboxes.delete(inbox); inbox.close(); }
+  }
+
+  private closeInboxes(): void {
+    for (const inbox of this.inboxes) inbox.close();
+    this.inboxes.clear();
   }
 
   /** @internal A topic joined the set. */
@@ -121,10 +113,17 @@ export class SetSubscription<M = unknown> extends Emitter<SetSubscriptionEvents<
       events: this.opts.events,
     });
     this.subs.set(name, sub as unknown as Subscription);
-    sub.on('message', (m) => this.emit('message', m as M));
+    sub.on('message', (m) => {
+      for (const inbox of this.inboxes) if (!inbox.offer(m as M, m.payload.byteLength + 256)) this.inboxes.delete(inbox);
+      this.emit('message', m as M);
+    });
     sub.on('gap', (g) => this.emit('gap', g));
     sub.on('error', (e) => this.report(e));
-    sub.on('ended', (e) => this.emit('ended', e));
+    sub.on('ended', (e) => {
+      this.emit('ended', e);
+      if (e.local && (e.code === Code.ClientClosed || e.code === Code.IdentityChanged)) void this.unsubscribe();
+      else this.report(e);
+    });
     return sub.ready.then(
       () => undefined,
       (err: RealtimeError) => err,
