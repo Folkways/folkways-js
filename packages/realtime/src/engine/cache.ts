@@ -2,6 +2,7 @@ import type { Logger } from '../shared/logger';
 import { format128, parse128 } from '../shared/random';
 import { type DeliveryClass, type WireEvent } from '../transport';
 import { KEYS, type ScopedStore, type StoreCipher } from './store';
+import { eventBytes } from './event-bytes';
 
 export interface CacheLimits {
   /** Stream events kept per topic. */
@@ -111,7 +112,7 @@ export class MessageCache {
       const prefix = await this.store.scope();
       if (gen !== this.generation) return empty;
       const [m, v] = await Promise.all([this.read(prefix, KEYS.messages, topic), this.read(prefix, KEYS.values, topic)]);
-      if (gen !== this.generation || prefix !== this.store.prefix) return empty;
+      if (!this.current(prefix, gen)) return empty;
       const messages = ((m as Json[] | undefined) ?? []).slice(-this.limits.messagesPerTopic).map(decodeEvent);
       const values = ((v as { e: Json; d: DeliveryClass }[] | undefined) ?? []).map((x) => ({ event: decodeEvent(x.e), delivery: x.d }));
       this.touch(topic);
@@ -163,34 +164,34 @@ export class MessageCache {
   private async flushWork(gen: number): Promise<void> {
     try {
       const prefix = await this.store.scope();
-      if (gen !== this.generation || prefix !== this.store.prefix) return;
+      if (!this.current(prefix, gen)) return;
       if (!this.indexed) await this.indexDisk(prefix, gen);
-      if (gen !== this.generation || prefix !== this.store.prefix) return;
+      if (!this.current(prefix, gen)) return;
       const work = [...this.dirty];
       this.dirty.clear();
       const evicted = [...this.evicted]; this.evicted.clear();
       const pruneUnknown = this.pruneUnknown; this.pruneUnknown = false;
       if (pruneUnknown) {
         for (const topic of this.persisted.keys()) {
-          if (gen !== this.generation || prefix !== this.store.prefix) return;
+          if (!this.current(prefix, gen)) return;
           if (!this.topics.has(topic)) await this.deleteTopic(prefix, gen, topic);
         }
       }
       for (const topic of evicted) {
-        if (gen !== this.generation || prefix !== this.store.prefix) return;
+        if (!this.current(prefix, gen)) return;
         if (!this.topics.has(topic)) await this.deleteTopic(prefix, gen, topic);
       }
       for (const [topic, kinds] of work) {
-        if (gen !== this.generation || prefix !== this.store.prefix) break;
+        if (!this.current(prefix, gen)) break;
         if (!this.topics.has(topic)) continue;
         try {
           if (kinds.has('m')) await this.write(prefix, gen, KEYS.messages, topic, (this.messages.get(topic) ?? []).map(encodeEvent));
-          if (gen !== this.generation || prefix !== this.store.prefix) break;
+          if (!this.current(prefix, gen)) break;
           if (kinds.has('v')) await this.write(prefix, gen, KEYS.values, topic, (this.values.get(topic) ?? []).map((x) => ({ e: encodeEvent(x.event), d: x.delivery })));
         } catch (err) { this.log.warn('cache write failed', { topic, err }); }
       }
       // Eviction uses serialized lengths, never reads persisted values on the flush path.
-      if (gen === this.generation && prefix === this.store.prefix) await this.pruneDisk(prefix, gen);
+      if (this.current(prefix, gen)) await this.pruneDisk(prefix, gen);
     } catch (err) { this.log.warn('cache flush failed', { err }); }
   }
 
@@ -241,24 +242,20 @@ export class MessageCache {
     }
   }
 
-  private eventBytes(e: WireEvent): number {
-    return e.payload.byteLength + 128 + 2 * ((e.name?.length ?? 0) + (e.key?.length ?? 0) + e.publisher.length);
-  }
-
   private touch(topic: string): void {
     this.topics.delete(topic);
     this.topics.set(topic, true);
   }
 
   private setMessages(topic: string, list: WireEvent[]): void {
-    const size = list.reduce((n, e) => n + this.eventBytes(e), 0);
+    const size = list.reduce((n, e) => n + eventBytes(e), 0);
     this.total += size - (this.sizes.get(topic) ?? 0);
     this.sizes.set(topic, size);
     this.messages.set(topic, list);
   }
 
   private replaceValues(topic: string, values: CachedTopic['values']): void {
-    const size = values.reduce((n, v) => n + this.eventBytes(v.event), 0);
+    const size = values.reduce((n, v) => n + eventBytes(v.event), 0);
     this.total += size - (this.valueSizes.get(topic) ?? 0);
     this.valueSizes.set(topic, size);
     this.values.set(topic, values);
@@ -296,7 +293,7 @@ export class MessageCache {
   private async write(prefix: string, gen: number, family: string, topic: string, data: unknown): Promise<void> {
     let v = JSON.stringify(data);
     if (this.cipher) v = await this.cipher.encrypt(v);
-    if (gen !== this.generation || prefix !== this.store.prefix) return;
+    if (!this.current(prefix, gen)) return;
     await this.store.store.set(prefix + family + encodeURIComponent(topic), v);
     if (this.current(prefix, gen)) this.account(topic, family, v.length);
   }

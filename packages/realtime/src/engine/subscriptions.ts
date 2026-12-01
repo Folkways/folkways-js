@@ -19,6 +19,7 @@ import {
   StartAt,
 } from '../transport';
 import type { MessageCache } from './cache';
+import { eventBytes } from './event-bytes';
 import type { CursorStore } from './cursor-store';
 import { ExpiryScheduler } from './expiry-scheduler';
 
@@ -41,11 +42,6 @@ export const DEFAULT_INBOUND_LIMITS: InboundLimits = {
   maxCount: 65536, maxBytes: 32 * MIB,
   stateCount: 65536, stateBytes: 32 * MIB,
 };
-function eventBytes(event: WireEvent): number {
-  let bytes = event.payload.byteLength + 128 + 2 * ((event.name?.length ?? 0) + (event.key?.length ?? 0) + event.publisher.length);
-  for (const [k, value] of event.headers ?? []) bytes += 2 * (k.length + value.length) + 32;
-  return bytes;
-}
 type CallbackWork = { fn: () => Promise<void>; count: number; bytes: number };
 
 /** How a subscription starts when there is no cursor to resume from. */
@@ -353,7 +349,6 @@ export class SubscriptionRegistry {
   private queuedBytes = 0;
   private snapshotCount = 0;
   private snapshotBytes = 0;
-  private stateCount = 0;
   private stateBytes = 0;
   // Sum of max(committed, staged) per topic: reserve growth without charging replacements twice.
   private reservedCount = 0;
@@ -782,7 +777,6 @@ export class SubscriptionRegistry {
     if (reservedCount > this.limits.stateCount || reservedBytes > this.limits.stateBytes) return false;
     this.reservedCount = reservedCount;
     this.reservedBytes = reservedBytes;
-    this.stateCount += count;
     this.stateBytes += bytes;
     entry.stateCount = nextCount;
     entry.stateBytes = nextBytes;

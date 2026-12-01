@@ -252,13 +252,14 @@ export class PollSession implements Session {
     const backoff = new Backoff({ initialDelayMs: 500, maxDelayMs: 15_000 });
     while (!this.ended) {
       const { registry } = this.host;
-      if (registry.entries().length === 0) {
+      const entries = registry.entries();
+      if (entries.length === 0) {
         await this.waitForWork();
         continue;
       }
       try {
         let retryAfter = 0;
-        for (const e of registry.entries()) {
+        for (const e of entries) {
           if ((e.wire !== 'idle' && !e.retype) || !registry.canPoll(e)) continue;
           if (!e.loaded) await e.loading;
           if (e.removed || this.ended) continue;
@@ -266,12 +267,13 @@ export class PollSession implements Session {
         }
         // A filter may widen again while its probe is in flight. Finish that
         // expansion before building any ordinary delta poll for the topic.
-        if (registry.entries().some((e) => e.wire === 'active' && e.retype && registry.canPoll(e))) continue;
-        const active = registry.entries().filter((e) => e.wire === 'active' && !e.retype && registry.canPoll(e));
+        const current = registry.entries();
+        if (current.some((e) => e.wire === 'active' && e.retype && registry.canPoll(e))) continue;
+        const active = current.filter((e) => e.wire === 'active' && !e.retype && registry.canPoll(e));
         if (active.length > 0 && !this.ended) {
           await this.longPoll(active);
         } else {
-          await sleep(Math.max(retryAfter, registry.entries().some((e) => e.wire === 'active') ? 50 : 1_000), this.endController.signal);
+          await sleep(Math.max(retryAfter, current.some((e) => e.wire === 'active') ? 50 : 1_000), this.endController.signal);
         }
         backoff.reset();
       } catch (e) {
