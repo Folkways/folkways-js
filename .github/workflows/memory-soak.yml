@@ -26,8 +26,8 @@ jobs:
         with:
           node-version-file: .nvmrc
       - run: pnpm install --frozen-lockfile
-      - name: Headless resource churn
+      - name: SDK traffic and post-GC memory regression
         env:
           FOLKWAYS_MEMORY_SOAK: '1'
-          FOLKWAYS_SOAK_DURATION_MS: ${{ github.event_name == 'schedule' && '1800000' || '300000' }}
+          FOLKWAYS_SOAK_DURATION_MS: ${{ github.event_name == 'schedule' && '1800000' || github.event_name == 'workflow_dispatch' && '300000' || '60000' }}
         run: pnpm --filter @folkwaysio/realtime exec node --expose-gc node_modules/vitest/vitest.mjs run test/memory-soak.test.ts

@@ -4,7 +4,7 @@ Do not publish the new SDK release until the complete qualification matrix passe
 
 ## Local CI
 
-Validation builds and tests the SDK and examples, checks public package contents, and reports base/head ESM and IIFE raw, gzip and Brotli bytes. The Memory soak workflow performs five minutes of headless handle/view churn on pull requests and thirty minutes weekly. It is synthetic and does not establish service capacity or real network memory behavior.
+Validation builds and tests the SDK and examples, checks public package contents, and reports base/head ESM and IIFE raw, gzip and Brotli bytes. The Memory soak workflow runs one minute of actual fake-transport publishes, snapshots, deliveries, subscriptions, view leases and iterators on pull requests, five minutes on manual dispatch, and thirty minutes weekly. It checks bounded resource counters and post-GC heap/external/array-buffer growth against a warm baseline. It is synthetic and does not establish service capacity or real network memory behavior.
 
 ## Real test service
 
@@ -27,7 +27,7 @@ Repeat with HTTP. Capture output and compare post-warm-up heapUsed, external, ar
 
 ## Release evidence
 
-- Deterministic resource regression suite and five-minute CI churn.
+- Deterministic resource regression suite and one-minute PR smoke; run the five-minute manual workflow before release.
 - Thirty-to-sixty-minute scheduled soak with plateau evidence.
 - Real WebSocket and HTTP integration, gap/overflow recovery, identity-switch isolation.
 - 200-client heap comparison, 5,000-client chat qualification and 24-hour soak.

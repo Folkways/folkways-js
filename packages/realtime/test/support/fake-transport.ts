@@ -69,6 +69,9 @@ export class FakeConn implements StreamConnection {
     });
   }
 
+  /** For long-running tests: discard observations after all expected frames were consumed. */
+  discardRecords(): void { this.received.length = 0; this.unread.length = 0; }
+
   sent(type: ClientMsg['type']): ClientFrame[] {
     return this.received.filter((f) => f.msg.type === type);
   }
