@@ -1,3 +1,4 @@
+import { compactPayload } from '../shared/compact-payload';
 import { Code, codeInfo } from '../shared/codes';
 import { RealtimeError, localError } from '../shared/errors';
 import type { Logger } from '../shared/logger';
@@ -83,6 +84,7 @@ interface Entry {
 export class PublishQueue {
   private seq = 0;
   private pendingBytes = 0;
+  private inflight = 0;
   private readonly entries = new Map<number, Entry>();
   private readonly queue: OutboundPublish[] = [];
   private flushScheduled = false;
@@ -162,7 +164,9 @@ export class PublishQueue {
         return Promise.reject(localError(Code.QueueFull, `${why} (${this.opts.maxQueued})`));
       }
     }
-    // Count the retained backing allocation, not just the visible payload.
+    // Detach tiny slices from large packet/Buffer pools before charging ownership.
+    const payload = compactPayload(body.payload);
+    if (payload !== body.payload) body = { ...body, payload };
     let bytes = body.payload.buffer.byteLength + 128 + 2 * (topic.length + (body.name?.length ?? 0) + (body.key?.length ?? 0));
     for (const [k, v] of body.headers ?? []) bytes += 2 * (k.length + v.length) + 32;
     if (this.entries.size >= (this.opts.maxPending ?? 1_000) || this.pendingBytes + bytes > (this.opts.maxPendingBytes ?? 16 * 1024 * 1024)) {
@@ -201,9 +205,7 @@ export class PublishQueue {
 
   /** Publishes not sent yet: queued, or waiting to be retried. */
   private held(): number {
-    let count = 0;
-    for (const e of this.entries.values()) if (e.p.state !== 'inflight') count++;
-    return count;
+    return this.entries.size - this.inflight;
   }
 
   /** Sends whatever is queued, if a session can take it and the node lets it. */
@@ -224,6 +226,7 @@ export class PublishQueue {
     const batch = this.queue.splice(0, this.queue.length).filter((p) => p.state === 'queued');
     for (const p of batch) {
       p.state = 'inflight';
+      this.inflight++;
       p.attempts++;
     }
     if (batch.length > 0) this.sink.send(batch);
@@ -250,6 +253,7 @@ export class PublishQueue {
       for (let i = 1; i < p.attempts; i++) backoff.next();
       const delay = backoff.next(err.retryAfterMs ?? 0);
       this.opts.logger.debug('publish retry scheduled', { topic: p.topic, code: err.codeName, delay });
+      if (p.state === 'inflight') this.inflight--;
       p.state = 'waiting';
       e.retryTimer = setTimeout(() => {
         e.retryTimer = undefined;
@@ -326,6 +330,7 @@ export class PublishQueue {
       .filter((p) => p.state === 'inflight')
       .sort((a, b) => a.id - b.id);
     for (const p of inflight) p.state = 'queued';
+    this.inflight = 0;
     const fireAndForget = inflight.filter((p) => !p.wantsAck);
     for (const p of fireAndForget) this.settle(p, undefined);
     this.queue.unshift(...inflight.filter((p) => p.wantsAck));
@@ -384,6 +389,7 @@ export class PublishQueue {
     if (!e) return undefined;
     this.entries.delete(p.id);
     this.pendingBytes -= e.bytes;
+    if (p.state === 'inflight') this.inflight--;
     p.state = 'done';
     clearTimeout(e.timer);
     if (p.outboxKey) void this.opts.outbox?.remove(p.outboxKey);

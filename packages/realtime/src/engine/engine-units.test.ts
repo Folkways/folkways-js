@@ -429,6 +429,16 @@ describe('PublishQueue', () => {
     expect(q.bytes).toBe(0);
   });
 
+  it('does not charge a tiny publish for an entire pooled backing buffer', async () => {
+    const { q, sent } = queue({ maxPendingBytes: 1024 });
+    const p = q.submit('t/x', { ...body, payload: new Uint8Array(8192).subarray(10, 11) }, true);
+    await Promise.resolve();
+    expect(sent[0]![0]!.body.payload.buffer.byteLength).toBe(1);
+    q.acked(sent[0]![0]!, ack);
+    await p;
+    expect(q.bytes).toBe(0);
+  });
+
   it('bounds the offline queue and times out', async () => {
     const { q } = queue({ online: false, maxQueued: 1, timeoutMs: 20 });
     const a = q.submit('t/x', body, true);

@@ -71,6 +71,8 @@ export class TopicViews {
   readonly messages: Live<readonly TopicMessage[]>;
   private list: Entry[] = [];
   private bytes = 0;
+  private pendingBytes = 0;
+  private settledCount = 0;
   private messageRefs = 0;
   private messageGeneration = 0;
   private messageLinger?: ReturnType<typeof setTimeout>;
@@ -149,7 +151,7 @@ export class TopicViews {
     this.messageLinger = undefined;
     this.messageGeneration++;
     this.budget.bytes -= this.bytes;
-    this.bytes = 0;
+    this.bytes = this.pendingBytes = this.settledCount = 0;
     this.list = [];
     this.messages.set(EMPTY_MESSAGES);
   }
@@ -196,7 +198,7 @@ export class TopicViews {
       if (this.list[same]!.fromCache && !m.fromCache) {
         const next = [...this.list];
         next[same] = { ...m, status: 'sent' };
-        this.commit(next);
+        this.commit(next, [this.list[same]!], [next[same]!]);
       }
       return;
     }
@@ -209,13 +211,19 @@ export class TopicViews {
       const firstLive = next.findIndex((e) => !e.fromCache);
       next.splice(firstLive < 0 ? next.length : firstLive, 0, entry);
     } else next.push(entry);
-    this.commit(next);
+    this.commit(next, mine >= 0 ? [this.list[mine]!] : [], [entry]);
   }
 
   /** The live subscription answered: cached messages are confirmed. */
   confirmCached(): void {
     if (!this.list.some((e) => e.fromCache)) return;
-    this.commit(this.list.map((e) => (e.fromCache ? { ...e, fromCache: false } : e)));
+    this.list = this.list.map((e) => {
+      if (!e.fromCache) return e;
+      const next = { ...e, fromCache: false };
+      sizes.set(next, messageBytes(e));
+      return next;
+    });
+    this.messages.set(Object.freeze(this.list));
   }
 
   /** Values changed without a stream event (snapshot, resync). */
@@ -226,7 +234,8 @@ export class TopicViews {
   /** Shows a stream publish at once, as `pending`. */
   addPending(localId: string, m: Message, retry: () => Promise<void>): boolean {
     if (!this.hasMessages) return false;
-    return this.commit([...this.list, { ...m, localId, status: 'pending', retry }]);
+    const entry: Entry = { ...m, localId, status: 'pending', retry };
+    return this.commit([...this.list, entry], [], [entry]);
   }
 
   /** PubAck: the send is `sent`; the delivered copy will replace it in place. */
@@ -238,7 +247,7 @@ export class TopicViews {
       const next = [...this.list];
       next[i] = next[delivered]!;
       next.splice(delivered, 1);
-      this.commit(next);
+      this.commit(next, [this.list[i]!], []);
       return;
     }
     this.update(localId, (e) => ({
@@ -264,7 +273,7 @@ export class TopicViews {
     if (i < 0) return false;
     const next = [...this.list];
     next[i] = { ...next[i]!, status: 'pending', pending: true, error: undefined };
-    return this.commit(next);
+    return this.commit(next, [this.list[i]!], [next[i]!]);
   }
 
   private update(localId: string, fn: (e: Entry) => Entry): void {
@@ -272,18 +281,20 @@ export class TopicViews {
     if (i < 0) return;
     const next = [...this.list];
     next[i] = fn(next[i]!);
-    this.commit(next);
+    this.commit(next, [this.list[i]!], [next[i]!]);
   }
 
-  private commit(next: Entry[]): boolean {
+  private commit(next: Entry[], removed: readonly Entry[], added: readonly Entry[]): boolean {
     const allowance = Math.min(TOPIC_MESSAGE_BYTES, MESSAGE_BYTES - this.budget.bytes + this.bytes);
-    let bytes = 0, pendingBytes = 0, settled = 0;
-    for (const e of next) {
-      const size = messageBytes(e);
+    let bytes = this.bytes, pendingBytes = this.pendingBytes, settled = this.settledCount;
+    const account = (e: Entry, sign: number) => {
+      const size = sign * messageBytes(e);
       bytes += size;
       if (e.status === 'pending') pendingBytes += size;
-      else settled++;
-    }
+      else settled += sign;
+    };
+    for (const e of removed) account(e, -1);
+    for (const e of added) account(e, 1);
     if (pendingBytes > allowance) return false;
     // History has its own window. Pending sends never displace one another.
     while (settled > MESSAGE_WINDOW || bytes > allowance) {
@@ -295,6 +306,8 @@ export class TopicViews {
     }
     this.budget.bytes += bytes - this.bytes;
     this.bytes = bytes;
+    this.pendingBytes = pendingBytes;
+    this.settledCount = settled;
     this.list = next;
     this.messages.set(Object.freeze(next));
     return true;
