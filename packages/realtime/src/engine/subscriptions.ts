@@ -353,6 +353,7 @@ export class SubscriptionRegistry {
 
   get retainedStateBytes(): number { return this.stateBytes; }
   resetCache(): void { this.opts.cache?.reset(); }
+  async flushCache(): Promise<void> { await this.opts.cache?.flush(); }
   get cacheTopics(): number { return this.opts.cache?.size ?? 0; }
   get cacheBytes(): number { return this.opts.cache?.bytes ?? 0; }
   get inboundCount(): number { return this.queuedCount + this.snapshotCount; }

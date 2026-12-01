@@ -67,7 +67,9 @@ export class MessageCache {
   private readonly dirty = new Map<string, Set<'m' | 'v'>>();
   private readonly values = new Map<string, CachedTopic['values']>();
   private flushTimer?: ReturnType<typeof setTimeout>;
-  private flushing = false;
+  private flushing?: Promise<void>;
+  private readonly evicted = new Set<string>();
+  private pruneUnknown = false;
   private generation = 0;
 
   get size(): number { return this.topics.size; }
@@ -78,7 +80,7 @@ export class MessageCache {
     clearTimeout(this.flushTimer);
     this.flushTimer = undefined;
     this.messages.clear(); this.values.clear(); this.sizes.clear(); this.valueSizes.clear();
-    this.topics.clear(); this.dirty.clear(); this.total = 0;
+    this.topics.clear(); this.dirty.clear(); this.evicted.clear(); this.pruneUnknown = false; this.total = 0;
   }
 
   constructor(
@@ -138,14 +140,39 @@ export class MessageCache {
   async flush(): Promise<void> {
     clearTimeout(this.flushTimer);
     this.flushTimer = undefined;
-    if (this.flushing || this.dirty.size === 0) return;
-    this.flushing = true;
+    if (this.flushing) await this.flushing;
+    if (this.flushing) return this.flush();
+    if (this.dirty.size === 0 && !this.evicted.size && !this.pruneUnknown) return;
     const gen = this.generation;
+    this.flushing = this.flushWork(gen);
+    try { await this.flushing; }
+    finally {
+      this.flushing = undefined;
+      if (this.dirty.size || this.evicted.size || this.pruneUnknown) this.flushTimer ??= setTimeout(() => void this.flush(), 50);
+    }
+  }
+
+  private async flushWork(gen: number): Promise<void> {
     try {
       const prefix = await this.store.scope();
       if (gen !== this.generation) return;
       const work = [...this.dirty];
       this.dirty.clear();
+      const evicted = [...this.evicted]; this.evicted.clear();
+      const pruneUnknown = this.pruneUnknown; this.pruneUnknown = false;
+      if (pruneUnknown) {
+        for (const family of [KEYS.messages, KEYS.values]) {
+          for (const key of await this.store.store.keys(prefix + family)) {
+            if (gen !== this.generation || prefix !== this.store.prefix) return;
+            const topic = decodeURIComponent(key.slice(prefix.length + family.length));
+            if (!this.topics.has(topic)) await this.store.store.delete(key);
+          }
+        }
+      }
+      for (const topic of evicted) {
+        if (gen !== this.generation || prefix !== this.store.prefix) return;
+        if (!this.topics.has(topic)) await this.deleteTopic(prefix, topic);
+      }
       for (const [topic, kinds] of work) {
         if (gen !== this.generation || prefix !== this.store.prefix) break;
         if (!this.topics.has(topic)) continue;
@@ -155,14 +182,41 @@ export class MessageCache {
           if (kinds.has('v')) await this.write(prefix, gen, KEYS.values, topic, (this.values.get(topic) ?? []).map((x) => ({ e: encodeEvent(x.event), d: x.delivery })));
         } catch (err) { this.log.warn('cache write failed', { topic, err }); }
       }
-    } finally {
-      this.flushing = false;
-      if (this.dirty.size) this.flushTimer ??= setTimeout(() => void this.flush(), 50);
+      // Reconcile older persisted entries too: the adapter may survive many SDK instances.
+      if (gen === this.generation && prefix === this.store.prefix) await this.pruneDisk(prefix, gen);
+    } catch (err) { this.log.warn('cache flush failed', { err }); }
+  }
+
+  private async deleteTopic(prefix: string, topic: string): Promise<void> {
+    const key = encodeURIComponent(topic);
+    await this.store.store.delete(prefix + KEYS.messages + key);
+    await this.store.store.delete(prefix + KEYS.values + key);
+  }
+
+  private async pruneDisk(prefix: string, gen: number): Promise<void> {
+    const sizes = new Map<string, number>();
+    let total = 0;
+    for (const family of [KEYS.messages, KEYS.values]) {
+      for (const key of await this.store.store.keys(prefix + family)) {
+        if (gen !== this.generation || prefix !== this.store.prefix) return;
+        const topic = decodeURIComponent(key.slice(prefix.length + family.length));
+        const size = (await this.store.store.get(key))?.length ?? 0;
+        sizes.set(topic, (sizes.get(topic) ?? 0) + size);
+        total += size;
+      }
+    }
+    // Prefer resident topics. The stored representation includes encoding overhead.
+    const oldest = [...sizes.keys()].filter((t) => !this.topics.has(t)).concat([...this.topics.keys()].filter((t) => sizes.has(t)));
+    for (const topic of oldest) {
+      if (total <= this.limits.maxBytes * 2 && sizes.size <= 256) break;
+      if (gen !== this.generation || prefix !== this.store.prefix) return;
+      await this.deleteTopic(prefix, topic);
+      total -= sizes.get(topic)!; sizes.delete(topic);
     }
   }
 
   private eventBytes(e: WireEvent): number {
-    return e.payload.buffer.byteLength + 128 + 2 * ((e.name?.length ?? 0) + (e.key?.length ?? 0) + e.publisher.length);
+    return e.payload.byteLength + 128 + 2 * ((e.name?.length ?? 0) + (e.key?.length ?? 0) + e.publisher.length);
   }
 
   private touch(topic: string): void {
@@ -192,6 +246,9 @@ export class MessageCache {
       this.total -= (this.sizes.get(topic) ?? 0) + (this.valueSizes.get(topic) ?? 0);
       this.topics.delete(topic); this.sizes.delete(topic); this.valueSizes.delete(topic);
       this.messages.delete(topic); this.values.delete(topic); this.dirty.delete(topic);
+      if (this.evicted.size < 256) this.evicted.add(topic);
+      else this.pruneUnknown = true;
+      if (!this.flushing) this.flushTimer ??= setTimeout(() => void this.flush(), 50);
     }
   }
 

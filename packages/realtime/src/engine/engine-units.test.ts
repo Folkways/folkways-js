@@ -11,6 +11,7 @@ import { Backoff, PollPacer } from './backoff';
 import { memoryCursorStore } from './cursor-store';
 import { Outbox } from './outbox';
 import { KEYS, ScopedStore, memoryStore, scopePrefix } from './store';
+import { MessageCache } from './cache';
 import { packetize } from './packets';
 import { httpReachable } from './poll-session';
 import { TransportError } from '../transport';
@@ -288,6 +289,26 @@ describe('ScopedStore', () => {
     expect(scopePrefix('seg', undefined, true)).toBe('fw/seg/~anon/');
     await s.wipe();
     expect(await raw.keys('fw/')).toEqual([]);
+  });
+});
+
+describe('MessageCache', () => {
+  it('deletes evicted persisted cache topics without touching cursors or outbox', async () => {
+    const raw = { ...memoryStore(), persistent: true };
+    const scoped = new ScopedStore(raw, silentLogger);
+    scoped.setScope('fw/s/u/');
+    const cache = new MessageCache(scoped, { messagesPerTopic: 100, maxBytes: 4000 }, silentLogger);
+    await raw.set('fw/s/u/c/keep', '1:1');
+    await raw.set('fw/s/u/o/keep', 'pending');
+    for (let i = 0; i < 20; i++) {
+      cache.addMessage('chat/' + i, event(1n, 1n, 1n, 'x'.repeat(700)));
+      await cache.flush();
+    }
+    const keys = await raw.keys('fw/s/u/m/');
+    expect(keys.length).toBeLessThan(10);
+    expect(await raw.get('fw/s/u/c/keep')).toBe('1:1');
+    expect(await raw.get('fw/s/u/o/keep')).toBe('pending');
+    cache.reset();
   });
 });
 

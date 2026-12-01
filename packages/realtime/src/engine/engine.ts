@@ -306,9 +306,9 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
   /** Closes the connection for good. Pending publishes reject with `ClientClosed`. */
   /** Closes the connection for good; with `clear`, also wipes this identity's local data. */
   async close(opts: { clear?: boolean } = {}): Promise<void> {
-    if (opts.clear) await this.store.wipe();
     if (this.closedForGood) {
       await this.loop;
+      if (opts.clear) await this.store.wipe();
       return;
     }
     this.stopped = true;
@@ -322,10 +322,12 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.removeWakeListeners();
     this.publishes.close(err);
     this.registry.close(err);
-    this.registry.resetCache();
     this.emit('viewReset', true);
     this.setState('closed');
     this.rejectWaiters(err);
+    if (this.store.prefix !== undefined) await this.registry.flushCache();
+    this.registry.resetCache();
+    if (opts.clear) await this.store.wipe();
     await this.loop;
   }
 
