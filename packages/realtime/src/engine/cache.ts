@@ -36,6 +36,8 @@ export function encodeEvent(e: WireEvent): Json {
     topicId: e.topicId.toString(),
     epoch: e.epoch.toString(),
     seq: e.seq.toString(),
+    version: e.version?.toString(),
+    expiresAtMs: e.expiresAtMs?.toString(),
     payload: toBase64(e.payload),
     uid: e.uid ? format128(e.uid) : undefined,
   };
@@ -47,6 +49,8 @@ export function decodeEvent(o: Json): WireEvent {
     topicId: BigInt(o.topicId as string),
     epoch: BigInt(o.epoch as string),
     seq: BigInt(o.seq as string),
+    version: o.version == null ? undefined : BigInt(o.version as string),
+    expiresAtMs: o.expiresAtMs == null ? undefined : BigInt(o.expiresAtMs as string),
     payload: fromBase64(o.payload as string),
     uid: o.uid ? parse128(o.uid as string) : undefined,
   } as WireEvent;

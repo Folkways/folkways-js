@@ -6,7 +6,7 @@ import { mintToken } from '../../test/support/token';
 import { Code } from '../shared/codes';
 import { RealtimeError, localError } from '../shared/errors';
 import { silentLogger } from '../shared/logger';
-import { AckMode, DeliveryClass, FlowAction, OnGap, StartAt } from '../transport';
+import { AckMode, DeliveryClass, FlowAction, GapReason, OnGap, StartAt } from '../transport';
 import { Backoff, PollPacer } from './backoff';
 import { memoryCursorStore } from './cursor-store';
 import { Outbox } from './outbox';
