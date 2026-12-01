@@ -806,6 +806,17 @@ describe('SubscriptionRegistry', () => {
     expect(e.processed).toEqual({ epoch: 1n, seq: 3n });
   });
 
+  it('drains accepted stream work before reporting a terminal gap', async () => {
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    const { l, calls } = listener();
+    const e = r.add('chat/gap', { ...spec, onGap: OnGap.Fail }, l);
+    r.onDeliver(e, { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, 1n, 'one'), event(1n, 1n, 2n, 'two')] });
+    expect(r.onGap(e, { topicId: 1n, reason: GapReason.EpochLost, resumed: false })).toBe(false);
+    await e.chain;
+    expect(calls).toEqual(['event:1', 'event:2', 'gap', 'failed:InvalidCursor']);
+    expect(e.processed).toEqual({ epoch: 1n, seq: 2n });
+  });
+
   it('applies large presence snapshot chunks without consuming ordinary queue slots', async () => {
     const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
     const { l, calls } = listener();

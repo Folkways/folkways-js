@@ -294,7 +294,7 @@ export class PollSession implements Session {
     try {
       frames = await this.call(
         '/v1/poll',
-        [{ corr: this.corr(), msg: { type: 'poll', poll: { topics: [body], maxEvents: this.opts.maxEvents, waitMs: 0 } } }],
+        [{ corr: this.corr(), msg: { type: 'poll', poll: { topics: [body], maxEvents: Math.min(this.opts.maxEvents, this.host.registry.pollCapacity(e)), waitMs: 0 } } }],
         this.endController.signal,
       );
     } catch (err) {
@@ -365,11 +365,12 @@ export class PollSession implements Session {
     const recheck = anyEmpty && this.recheckNext;
     const waitMs = recheck ? 0 : anyEmpty ? Math.min(this.opts.waitMs, this.opts.emptyStateRecheckMs) : this.opts.waitMs;
     const topics = group.map((e) => this.pollBody(e, recheck));
+    const maxEvents = group.reduce((n, e) => Math.min(n, this.host.registry.pollCapacity(e)), this.opts.maxEvents);
     const before = group.map((e) => ({ received: e.received, latest: e.latest, stateLatest: e.stateLatest }));
     const started = Date.now();
     const frames = await this.call(
       '/v1/poll',
-      [{ corr: this.corr(), msg: { type: 'poll', poll: { topics, maxEvents: this.opts.maxEvents, waitMs } } }],
+      [{ corr: this.corr(), msg: { type: 'poll', poll: { topics, maxEvents, waitMs } } }],
       signal,
     );
     if (anyEmpty) this.recheckNext = !recheck;

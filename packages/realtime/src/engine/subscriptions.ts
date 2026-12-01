@@ -455,7 +455,7 @@ export class SubscriptionRegistry {
    * bookkeeping (long-poll answers every poll with a SubAck).
    */
   onSubAck(entry: TopicEntry, ack: SubAck, quiet = false): void {
-    if (entry.removed) return;
+    if (entry.removed || entry.ending) return;
     this.bind(entry, ack.topicId);
     entry.deliveryClass = ack.delivery;
     entry.allowed = ack.deliveries;
@@ -813,7 +813,7 @@ export class SubscriptionRegistry {
     const cache = this.opts.cache;
     if (!cache?.enabled) return;
     void cache.load(entry.name).then(({ messages, values }) => {
-      if (entry.removed || (messages.length === 0 && values.length === 0)) return;
+      if (entry.removed || entry.ending || (messages.length === 0 && values.length === 0)) return;
       const now = this.now();
       const fresh = !entry.everActive;
       // Persistent state is KV only. Do not revive an old ephemeral value from disk.
@@ -893,6 +893,10 @@ export class SubscriptionRegistry {
     return !entry.ending && entry.queuedCount < this.limits.perTopicCount / 2 && entry.queuedBytes < this.limits.perTopicBytes / 2;
   }
 
+  pollCapacity(entry: TopicEntry): number {
+    return Math.max(1, Math.min(this.limits.perTopicCount - entry.queuedCount, this.limits.maxCount - this.queuedCount));
+  }
+
   private fits(entry: TopicEntry, count: number, bytes: number, snapshot: boolean): boolean {
     const limit = this.limits;
     return entry.queuedCount + count <= limit.perTopicCount &&
@@ -949,13 +953,16 @@ export class SubscriptionRegistry {
       // shed the largest waiting backlog before refusing a healthy topic.
       const limit = this.limits;
       if (entry.queuedCount + count <= limit.perTopicCount && entry.queuedBytes + bytes <= (snapshot ? Math.max(limit.perTopicBytes, limit.stateBytes) : limit.perTopicBytes)) {
-        let victim = entry;
-        for (const candidate of this.byName.values()) {
-          if (!candidate.ending && candidate.work.length &&
-              Math.max(candidate.queuedCount / limit.perTopicCount, candidate.queuedBytes / limit.perTopicBytes) >
-              Math.max(victim.queuedCount / limit.perTopicCount, victim.queuedBytes / limit.perTopicBytes)) victim = candidate;
+        while (!this.fits(entry, count, bytes, snapshot)) {
+          let victim = entry;
+          for (const candidate of this.byName.values()) {
+            if (candidate.work.some((work) => work.count > 0) &&
+                Math.max(candidate.queuedCount / limit.perTopicCount, candidate.queuedBytes / limit.perTopicBytes) >
+                Math.max(victim.queuedCount / limit.perTopicCount, victim.queuedBytes / limit.perTopicBytes)) victim = candidate;
+          }
+          if (victim === entry) break;
+          this.overflow(victim);
         }
-        if (victim !== entry) this.overflow(victim);
       }
       if (!this.fits(entry, count, bytes, snapshot)) { this.overflow(entry); return false; }
     }

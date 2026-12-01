@@ -119,7 +119,11 @@ export class SetSubscription<M = unknown> extends Emitter<SetSubscriptionEvents<
     });
     sub.on('gap', (g) => this.emit('gap', g));
     sub.on('error', (e) => this.report(e));
-    sub.on('ended', (e) => { this.emit('ended', e); this.report(e); });
+    sub.on('ended', (e) => {
+      this.emit('ended', e);
+      if (e.local && (e.code === Code.ClientClosed || e.code === Code.IdentityChanged)) void this.unsubscribe();
+      else this.report(e);
+    });
     return sub.ready.then(
       () => undefined,
       (err: RealtimeError) => err,

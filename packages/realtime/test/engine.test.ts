@@ -1013,6 +1013,26 @@ describe('subscribe', () => {
     await iterator.return?.();
   });
 
+  it('fails only an iterator that exceeds its buffer', async () => {
+    const { c, conn } = await connected();
+    const room = c.topic('chat/iterator-overflow');
+    let seen = 0;
+    const callback = room.subscribe(() => { seen++; });
+    const pull = room.subscribe();
+    const s = await conn.next('subscribe');
+    conn.reply(s.corr, { type: 'subAck', topicId: 7n, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [] });
+    await Promise.all([callback.ready, pull.ready]);
+    const iterator = pull[Symbol.asyncIterator]();
+    const first = iterator.next();
+    for (let base = 0; base < 300; base += 32) conn.reply(0n, { type: 'deliver', topicId: 7n, delivery: DeliveryClass.Durable, replayed: false,
+      events: Array.from({ length: Math.min(32, 300 - base) }, (_, i) => event(7n, EPOCH, BigInt(base + i + 1), 'x')) });
+    expect((await first).done).toBe(false);
+    await until(() => seen === 300);
+    await expect(iterator.next()).rejects.toMatchObject({ code: Code.QueueFull });
+    expect(callback.status).toBe('active');
+    expect(pull.status).toBe('active');
+  });
+
   it('supports for-await iteration', async () => {
     const { c, conn } = await connected();
     const sub = c.topic<{ '': string }>('chat/lobby').subscribe();
@@ -1101,6 +1121,14 @@ describe('topic views', () => {
     await until(() => c.diagnostics().viewTopics === 0);
     expect(a.messages.getSnapshot()).toEqual([]);
     expect(b.messages.open().getSnapshot()).toEqual([]);
+  });
+
+  it('does not throw when a reactive view subscribes after client close', async () => {
+    const { c } = await connected();
+    const view = c.topic('chat/closed').messages;
+    await c.close();
+    expect(() => view.subscribe(() => {})()).not.toThrow();
+    expect(view.getSnapshot()).toEqual([]);
   });
 
   it('does not keep historical topic handles or create headless histories', async () => {
@@ -1380,6 +1408,25 @@ describe('topic sets', () => {
     expect(failed).toEqual([{ topic: 'chat/7', error: expect.objectContaining({ code: Code.Forbidden }) }]);
   });
 
+  it('continues set iteration when one member ends', async () => {
+    const { c, conn } = await connected();
+    const sub = c.topic(['chat/s1', 'chat/s2']).subscribe();
+    const a = await conn.next('subscribe'), b = await conn.next('subscribe');
+    conn.reply(a.corr, subAck(1n)); conn.reply(b.corr, subAck(2n));
+    await sub.ready;
+    const errors: Error[] = [];
+    sub.on('error', (err) => errors.push(err));
+    const iterator = sub[Symbol.asyncIterator]();
+    const next = iterator.next();
+    conn.reply(0n, { type: 'subEnded', topicId: 1n, code: Code.Forbidden, message: 'ended' });
+    conn.reply(0n, { type: 'deliver', topicId: 2n, delivery: DeliveryClass.Durable, replayed: false, events: [event(2n, EPOCH, 1n, 'still active')] });
+    expect((await next).value.data).toBe('still active');
+    await until(() => errors.length === 1);
+    expect(errors[0]).toMatchObject({ code: Code.Forbidden });
+    await sub.unsubscribe();
+    expect((await iterator.next()).done).toBe(true);
+  });
+
   it('rejects ready with strict: true when a topic fails', async () => {
     const { c, conn } = await connected();
     const sub = c.topic(['a/1', 'a/2']).subscribe({ strict: true });
@@ -1634,6 +1681,23 @@ describe('persistent outbox', () => {
 });
 
 describe('message cache', () => {
+  it('flushes a just-delivered cached message before closing', async () => {
+    const store = { ...memoryStore(), persistent: true };
+    const fake = new FakeStreamTransport();
+    const c = client(fake, { store });
+    const conn = await fake.nextConn();
+    await conn.welcome(); await c.connect();
+    const room = c.topic('chat/flush');
+    room.messages.open();
+    const sub = room.subscribe();
+    const s = await conn.next('subscribe');
+    conn.reply(s.corr, { type: 'subAck', topicId: 9n, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [] });
+    await sub.ready;
+    conn.reply(0n, { type: 'deliver', topicId: 9n, delivery: DeliveryClass.Durable, replayed: false, events: [event(9n, EPOCH, 1n, 'cached')] });
+    await until(() => room.messages.getSnapshot().length === 1);
+    await c.close();
+    expect(await store.get(`fw/${DEV_SEGMENT}/alice/m/chat%2Fflush`)).toContain('Y2FjaGVk');
+  });
   it('renders cached messages and values on reload, then confirms them when the node answers', async () => {
     const store = { ...memoryStore(), persistent: true };
     const fake = new FakeStreamTransport();
