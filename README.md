@@ -4,7 +4,7 @@
   </a>
 </p>
 
-# Folkways Realtime for JavaScript
+# Folkways Realtime SDK for JS/TS
 
 Live chat, feeds, read receipts, typing indicators and presence for web, mobile and Node.js apps.
 
