@@ -6,7 +6,7 @@ import type { SigningKey } from '@folkwaysio/realtime/server';
 export interface Config {
   host: string;
   port: number;
-  /** The node URL, e.g. `https://realtime.example.com`. */
+  /** The node URL, e.g. `https://realtime.folkways.net`. */
   serviceUrl: string;
   /** The node's WebSocket URL, only when it serves WebSocket apart from HTTP (a local node). */
   webSocketUrl?: string;

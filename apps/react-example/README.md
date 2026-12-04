@@ -16,7 +16,7 @@ several times.
 
 ## Before you start
 
-In the [Folkways dashboard](https://docs.folkways.io/docs/js-sdk/prerequisites), set up a segment with:
+In the [Folkways dashboard](https://docs.folkways.io/docs/get-started/console-setup), set up a segment with:
 
 - a signing key, which the token server uses to sign your tokens;
 - one mixed topic rule for `chat/lobby`, with presence enabled. Grant subscribe, history, publish, set, signal and presence in the rule. Paste this JSON into the topic-rule editor:
