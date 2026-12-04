@@ -50,7 +50,7 @@ token itself.
 ## Before you start
 
 - Node.js 20.12 or newer and pnpm, as the [development guide](../../docs/DEVELOPMENT.md#prerequisites) describes.
-- A segment in the [Folkways dashboard](https://docs.folkways.io/docs/js-sdk/prerequisites). For the example app,
+- A segment in the [Folkways dashboard](https://docs.folkways.io/docs/get-started/console-setup). For the example app,
   configure the single mixed-delivery `chat/lobby` rule in the [React example setup](../react-example/README.md#before-you-start). The token grants subscribe, history, publish, set, signal and presence on that exact room; the segment rule must allow these too.
 
 ## 1. Create a signing key
@@ -84,7 +84,7 @@ chmod 600 secrets/signing-key.pem
 Then fill in `.env`, which git ignores too:
 
 ```bash
-FOLKWAYS_URL=https://realtime.example.com
+FOLKWAYS_URL=https://realtime.folkways.net
 FOLKWAYS_SEGMENT_ID=00000000-0000-4000-8000-000000000043
 FOLKWAYS_KEY_ID=backend-2026-10
 FOLKWAYS_PRIVATE_KEY_FILE=./secrets/signing-key.pem
@@ -240,7 +240,7 @@ app.post('/api/realtime-token', requireLogin, async (req, res) => {
 - **Same origin.** Serve the token endpoint from your app's origin, or proxy it there as the example app does. Then
   the browser sends your own session cookie with the SDK's `authUrl` request and no CORS is needed.
 - **Publishing from your backend.** The same `folkways` client publishes events over HTTP, such as a notice after a
-  payment. See [Issue tokens from your backend](https://docs.folkways.io/docs/js-sdk/server-tokens).
+  payment. See [Issue tokens from your backend](https://docs.folkways.io/docs/js-sdk/server).
 
 ## Before you deploy
 

@@ -14,7 +14,7 @@ import { createDmApi, type DmApi } from './dm';
 import { validIdentity } from './identity';
 
 export interface RestOptions {
-  /** Base URL of the node's HTTP port, e.g. `https://realtime.example.com`. */
+  /** Base URL of the node's HTTP port, e.g. `https://realtime.folkways.net`. */
   url: string;
   /** The segment's id (a UUID, from the dashboard). Every token names it. */
   segment: string;
@@ -86,7 +86,7 @@ function isBrowser(): boolean {
  *
  *   import { Folkways } from '@folkwaysio/realtime/server';
  *   const folkways = new Folkways.Rest({
- *     url: 'https://realtime.example.com',
+ *     url: 'https://realtime.folkways.net',
  *     segment: process.env.FOLKWAYS_SEGMENT_ID!,
  *     signingKey: { kid: 'backend-2026-10', privateKey: process.env.FOLKWAYS_PRIVATE_KEY! },
  *   });
