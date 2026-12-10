@@ -13,7 +13,5 @@ export default defineConfig({
   minify: true,
   splitting: false,
   external: ['ws'],
-  // The <script> build targets browsers/workers; Node TLS ticket handling belongs to the module builds.
-  define: { __FOLKWAYS_NODE_TLS__: 'false' },
   outDir: 'dist',
 });

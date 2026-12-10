@@ -19,5 +19,4 @@ export default defineConfig((options) => ({
   minify: false,
   splitting: false,
   external: ['ws'],
-  define: { __FOLKWAYS_NODE_TLS__: 'true' },
 }));

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync, statSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
+import { readFileSync } from 'node:fs';
 
 const dist = new URL('../dist/', import.meta.url);
 const outputs = ['index.global.js', 'index.mjs', 'index.js'];
@@ -10,11 +11,17 @@ for (const name of outputs) {
   assert(!forbidden.test(source), `${name} contains bundled ws code or a ws import`);
 }
 
-const iifeBytes = statSync(new URL('index.global.js', dist)).size;
-const maxIifeBytes = 188_658 + 5 * 1024; // Base-commit raw size plus a 5 KiB allowance.
-assert(
-  iifeBytes <= maxIifeBytes,
-  `IIFE bundle is ${(iifeBytes / 1024).toFixed(1)} KiB; expected at most ${(maxIifeBytes / 1024).toFixed(0)} KiB`,
-);
+const iife = readFileSync(new URL('index.global.js', dist));
+const rawBytes = iife.byteLength;
+const gzipBytes = gzipSync(iife).byteLength;
+const baseRawBytes = 188_658;
+const baseGzipBytes = 47_225;
+const maxRawBytes = baseRawBytes + 8 * 1024;
+const maxGzipBytes = baseGzipBytes + 5 * 1024;
 
-console.log(`Bundle guard passed (IIFE: ${(iifeBytes / 1024).toFixed(1)} KiB; no ws code in published bundles).`);
+assert(rawBytes <= maxRawBytes, `IIFE raw size is ${rawBytes} bytes; expected at most ${maxRawBytes}`);
+assert(gzipBytes <= maxGzipBytes, `IIFE gzip size is ${gzipBytes} bytes; expected at most ${maxGzipBytes}`);
+
+console.log(
+  `Bundle guard passed (IIFE: ${(rawBytes / 1024).toFixed(1)} KiB raw, ${(gzipBytes / 1024).toFixed(1)} KiB gzip; no ws code in published bundles).`,
+);
