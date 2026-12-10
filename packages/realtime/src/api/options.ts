@@ -70,7 +70,7 @@ export interface RealtimeOptions {
   sessionResume?: boolean;
   /** Reuse TLS sessions for the same hostname with the Node WebSocket transport. Default true. */
   tlsSessionReuse?: boolean;
-  /** Send a liveness probe after this much inbound silence. Default 10 000 ms. */
+  /** Send a liveness probe after this much inbound silence. Default 15 000 ms. */
   pingIntervalMs?: number;
   /** Unanswered probes before reconnecting. Default 2. */
   maxMissedPongs?: number;
@@ -230,7 +230,7 @@ export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
     webSocketRetryMs: positive(o.webSocketRetryMs, 300_000, 'webSocketRetryMs'),
     sessionResume: o.sessionResume ?? true,
     tlsSessionReuse: o.tlsSessionReuse ?? true,
-    pingIntervalMs: budget(o.pingIntervalMs, 10_000, 'pingIntervalMs'),
+    pingIntervalMs: budget(o.pingIntervalMs, 15_000, 'pingIntervalMs'),
     maxMissedPongs: budget(o.maxMissedPongs, 2, 'maxMissedPongs'),
     pongTimeoutMs: positive(o.pongTimeoutMs, 5_000, 'pongTimeoutMs'),
     cursorAckIntervalMs: positive(o.cursorAckIntervalMs, 5_000, 'cursorAckIntervalMs'),

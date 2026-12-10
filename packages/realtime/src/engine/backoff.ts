@@ -6,9 +6,8 @@ export interface BackoffOptions {
 /**
  * Exponential backoff with full jitter: attempt n waits a uniformly random
  * time in [0, cap], cap = min(max, initial * 2^n). With the server's
- * `retry_after_ms` as a floor it waits floor + [0, min(cap, floor)] instead,
- * so clients told the same wait (a rate-limited segment) do not all
- * come back at the same instant.
+ * `retry_after_ms` as a floor it adds jitter that grows with the attempt,
+ * while bounding the total wait to floor + maxDelayMs.
  */
 export class Backoff {
   private attempt = 0;
@@ -25,9 +24,9 @@ export class Backoff {
   next(floorMs = 0, initialMs = this.opts.initialDelayMs): number {
     const cap = Math.min(this.opts.maxDelayMs, initialMs * 2 ** Math.min(this.attempt, 30));
     this.attempt++;
-    // A server floor can itself exceed our cap. Still spread those clients after that floor.
-    const room = floorMs < this.opts.maxDelayMs ? this.opts.maxDelayMs - floorMs : cap;
-    const jitter = floorMs > 0 ? Math.min(cap, room, floorMs) : cap;
+    // Grow jitter above small server floors without exceeding floor + maxDelayMs.
+    const room = Math.max(0, this.opts.maxDelayMs - floorMs);
+    const jitter = floorMs > 0 ? Math.min(cap, Math.max(room, floorMs)) : cap;
     return floorMs + Math.floor(this.random() * jitter);
   }
 

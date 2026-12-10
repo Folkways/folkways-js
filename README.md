@@ -38,9 +38,19 @@ network drops, refreshes tokens before they expire and resumes each subscription
 npm install @folkwaysio/realtime
 ```
 
-Node.js 20 has no global `WebSocket`, so pass one from the `ws` package. React Native needs a
-`crypto.getRandomValues` polyfill. [Installation](https://docs.folkways.io/docs/js-sdk/installation) covers both,
-plus the `<script>` bundle.
+Node.js 20 has no built-in global `WebSocket`: install `ws` and pass it as `webSocket` when you want TLS ticket
+reuse. Node.js 22+ has a built-in `WebSocket` and works without `ws`, but its native implementation does not expose
+TLS ticket reuse. React Native needs a `crypto.getRandomValues` polyfill. [Installation](https://docs.folkways.io/docs/js-sdk/installation)
+covers both, plus the `<script>` bundle.
+
+For Node.js 20 with TLS ticket reuse:
+
+```ts
+import WebSocket from 'ws';
+import { Realtime } from '@folkwaysio/realtime';
+
+const client = new Realtime({ url, token, webSocket: WebSocket });
+```
 
 ## Quick start
 
@@ -113,9 +123,9 @@ On a WebSocket reconnect, the SDK sends the original sign-in token and the lates
 | Option | Default | Behaviour |
 | --- | --- | --- |
 | `sessionResume` | `true` | Keeps the latest credential in memory for this client. Closing the client or reloading the page discards it. Setting it to `false` still restores subscriptions from their cursors. |
-| `tlsSessionReuse` | `true` | In Node.js, the SDK uses `ws` and caches TLS tickets per hostname. Use the same hostname across reconnects. The receiving TLS endpoint must accept the ticket. Browsers manage TLS themselves. |
-| `pingIntervalMs` | `10_000` | Sends a ping after inbound silence, or earlier if the node requests a shorter heartbeat. |
-| `maxMissedPongs` | `2` | Starts failover after this many unanswered probes. Each waits `pongTimeoutMs` (default `5_000`). With the defaults a silent peer is detected in about 20 seconds. |
+| `tlsSessionReuse` | `true` | Pass the `ws` constructor through `webSocket` to reuse TLS tickets in Node.js. Node.js 22+ works with its native `WebSocket` but does not expose ticket reuse. The receiving TLS endpoint must accept the ticket. Browsers manage TLS themselves. |
+| `pingIntervalMs` | `15_000` | Sends a ping after inbound silence, with ±20% jitter, or earlier if the node requests a shorter heartbeat. |
+| `maxMissedPongs` | `2` | Starts failover after this many unanswered probes. Each waits `pongTimeoutMs` (default `5_000`). With the defaults a silent peer is detected in about 25 seconds. |
 
 Reconnects use exponential backoff with full jitter, starting at 0–1 second and growing to 30 seconds by default. A server retry hint sets a minimum wait. Draining uses that hint as its base and spreads clients after it. A connection that stays up for 60 seconds resets the backoff.
 

@@ -18,4 +18,5 @@ export default defineConfig((options) => ({
   clean: !options.watch,
   minify: false,
   splitting: false,
+  external: ['ws'],
 }));

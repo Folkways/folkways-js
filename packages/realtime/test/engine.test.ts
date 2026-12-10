@@ -180,6 +180,35 @@ describe('WebSocket session resume', () => {
     expect((await b.next('hello')).msg.hello).toMatchObject({ token: narrow, resumeToken: undefined });
   });
 
+  it.each([
+    {
+      name: 'presence visibility',
+      originalClaims: { presence: true, akid: 'api-key-a' },
+      renewedClaims: { presence: false, akid: 'api-key-a' },
+    },
+    {
+      name: 'API key id',
+      originalClaims: { presence: true, akid: 'api-key-a' },
+      renewedClaims: { presence: true, akid: 'api-key-b' },
+    },
+  ])('uses a full Hello when renewal changes $name', async ({ originalClaims, renewedClaims }) => {
+    const original = mintToken('alice', originalClaims);
+    const renewed = mintToken('alice', renewedClaims);
+    const fake = new FakeStreamTransport(), c = client(fake, { token: original });
+    const a = await fake.nextConn();
+    await a.welcome({ sessionId, resumeToken: ticket });
+    await c.connect();
+    const updated = c.updateToken(renewed);
+    a.reply((await a.next('reauth')).corr, { type: 'opOk' });
+    await updated;
+    a.drop();
+    const b = await fake.nextConn();
+    const hello = (await b.next('hello')).msg.hello;
+    expect(hello.token).toBe(renewed);
+    expect(hello.resumeToken).toBeUndefined();
+    expect(hello.resumeSession).toBeUndefined();
+  });
+
   it('honours a subscription retry hint despite unrelated registry changes', async () => {
     vi.useFakeTimers();
     const rng = vi.spyOn(Math, 'random').mockReturnValue(0.5);
@@ -204,14 +233,79 @@ describe('WebSocket session resume', () => {
     } finally { rng.mockRestore(); vi.useRealTimers(); }
   });
 
-  it('sends two unanswered probes and starts failover at 20 seconds of silence', async () => {
+  it('grows per-topic subscription backoff and resets it after SubAck', async () => {
     vi.useFakeTimers();
+    const rng = vi.spyOn(Math, 'random').mockReturnValue(0.5);
     try {
       const fake = new FakeStreamTransport(), c = client(fake);
       const a = await fake.nextConn();
       await a.welcome();
       await c.connect();
-      await vi.advanceTimersByTimeAsync(9_999);
+      const room = c.topic('chat/one');
+      const first = room.subscribe({ types: ['stream'] });
+      const reject = (corr: bigint, retryAfterMs = 0) => a.reply(corr, {
+        type: 'opError',
+        code: Code.RateLimited,
+        retryAfterMs,
+        message: 'slow down',
+        topicId: 0n,
+      });
+      const waitForRetry = async (delayMs: number, currentCount: number) => {
+        await vi.advanceTimersByTimeAsync(delayMs - 1);
+        expect(a.sent('subscribe')).toHaveLength(currentCount);
+        await vi.advanceTimersByTimeAsync(1);
+        return a.next('subscribe');
+      };
+
+      let request = await a.next('subscribe');
+      reject(request.corr, 2_000);
+      request = await waitForRetry(2_500, 1);
+      reject(request.corr);
+      request = await waitForRetry(2_000, 2);
+      reject(request.corr);
+      request = await waitForRetry(3_000, 3);
+      a.reply(request.corr, ack(1n));
+      await first.ready;
+
+      // Widening the filter forces a new Subscribe on the same TopicEntry.
+      const second = room.subscribe({ types: ['kv'] });
+      const unsubscribe = await a.next('unsubscribe');
+      const retype = await a.next('subscribe');
+      a.reply(unsubscribe.corr, { type: 'opOk' });
+      reject(retype.corr);
+      const retry = await waitForRetry(1_500, 5);
+      a.reply(retry.corr, ack(1n));
+      await second.ready;
+    } finally { rng.mockRestore(); vi.useRealTimers(); }
+  });
+
+  it.each([
+    { random: 0, delayMs: 12_000 },
+    { random: 0.999, delayMs: 17_994 },
+  ])('jitters the idle probe interval by ±20% ($delayMs ms)', async ({ random, delayMs }) => {
+    vi.useFakeTimers();
+    const rng = vi.spyOn(Math, 'random').mockReturnValue(random);
+    try {
+      const fake = new FakeStreamTransport(), c = client(fake);
+      const a = await fake.nextConn();
+      await a.welcome();
+      await c.connect();
+      await vi.advanceTimersByTimeAsync(delayMs - 1);
+      expect(a.sent('ping')).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(a.sent('ping')).toHaveLength(1);
+    } finally { rng.mockRestore(); vi.useRealTimers(); }
+  });
+
+  it('sends two unanswered probes and starts failover at about 25 seconds of silence', async () => {
+    vi.useFakeTimers();
+    const rng = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      const fake = new FakeStreamTransport(), c = client(fake);
+      const a = await fake.nextConn();
+      await a.welcome();
+      await c.connect();
+      await vi.advanceTimersByTimeAsync(14_999);
       expect(a.sent('ping')).toHaveLength(0);
       await vi.advanceTimersByTimeAsync(1);
       expect(a.sent('ping')).toHaveLength(1);
@@ -221,7 +315,7 @@ describe('WebSocket session resume', () => {
       expect(a.closed).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
       expect(a.closed).toBe(true);
-    } finally { vi.useRealTimers(); }
+    } finally { rng.mockRestore(); vi.useRealTimers(); }
   });
 
   it('keeps the backoff across short-lived connections and resets it after 60 seconds', async () => {

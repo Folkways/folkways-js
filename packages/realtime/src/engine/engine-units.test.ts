@@ -44,16 +44,24 @@ describe('Backoff', () => {
     expect(b.next()).toBe(99);
   });
 
-  it('waits at least retry_after, plus jitter of up to min(cap, retry_after), so a herd spreads out', () => {
+  it('waits at least retry_after and grows jitter above the floor without exceeding the delay budget', () => {
     const half = new Backoff({ initialDelayMs: 100, maxDelayMs: 1_000 }, () => 0.5);
-    // Caps 100, 200, 400, 800: the jitter grows with them but never past the floor itself.
-    expect([half.next(400), half.next(400), half.next(400), half.next(400)]).toEqual([450, 500, 600, 600]);
+    // Caps 100, 200, 400, 800; the available room above the floor is 600 ms.
+    expect([half.next(400), half.next(400), half.next(400), half.next(400)]).toEqual([450, 500, 600, 700]);
     const most = new Backoff({ initialDelayMs: 500, maxDelayMs: 30_000 }, () => 0.999);
     expect(most.next(5_000)).toBe(5_499);
     const many = Array.from({ length: 200 }, () => new Backoff({ initialDelayMs: 500, maxDelayMs: 30_000 }).next(5_000));
     expect(Math.min(...many)).toBeGreaterThanOrEqual(5_000);
     expect(Math.max(...many)).toBeLessThan(5_500);
     expect(new Set(many).size).toBeGreaterThan(50);
+  });
+
+  it('grows jitter above a small server retry hint over repeated attempts', () => {
+    const backoff = new Backoff({ initialDelayMs: 100, maxDelayMs: 10_000 }, () => 0.999);
+    const waits = Array.from({ length: 10 }, () => backoff.next(50));
+    expect(waits[0]).toBe(149);
+    expect(waits[9]).toBeGreaterThanOrEqual(8_000);
+    expect(waits.every((wait) => wait >= 50 && wait <= 10_050)).toBe(true);
   });
 });
 
@@ -148,9 +156,14 @@ describe('httpReachable', () => {
 });
 
 describe('TokenManager', () => {
-  it('reads exp and sub from a JWT', () => {
-    const t = mintToken('carol', { ttlSecs: 300, now: 1_700_000_000_000 });
-    expect(peekJwt(t)).toMatchObject({ exp: 1_700_000_300_000, sub: 'carol' });
+  it('reads exp, sub, presence and API key id from a JWT', () => {
+    const t = mintToken('carol', { ttlSecs: 300, now: 1_700_000_000_000, presence: false, akid: 'api-key-1' });
+    expect(peekJwt(t)).toMatchObject({
+      exp: 1_700_000_300_000,
+      sub: 'carol',
+      presence: false,
+      akid: 'api-key-1',
+    });
     expect(peekJwt('garbage')).toEqual({});
   });
 

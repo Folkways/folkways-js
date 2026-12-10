@@ -26,7 +26,14 @@ export class SessionResume {
     if (!saved || saved.helloToken === token) return;
     const a = peekJwt(saved.helloToken);
     const b = peekJwt(token);
-    if (a.seg !== b.seg || a.sub !== b.sub || a.kind !== b.kind || JSON.stringify(a.cap) !== JSON.stringify(b.cap)) {
+    if (
+      a.seg !== b.seg ||
+      a.sub !== b.sub ||
+      a.kind !== b.kind ||
+      a.presence !== b.presence ||
+      a.akid !== b.akid ||
+      JSON.stringify(a.cap) !== JSON.stringify(b.cap)
+    ) {
       this.clear();
     }
   }

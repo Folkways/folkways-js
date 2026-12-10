@@ -72,7 +72,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "tsup --config tsup.base.config.ts && tsup --config tsup.iife.config.ts",
+    "build": "tsup --config tsup.base.config.ts && tsup --config tsup.iife.config.ts && node scripts/check-bundles.mjs",
     "dev": "tsup --config tsup.base.config.ts --watch --sourcemap",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -85,8 +85,7 @@
     "prepublishOnly": "pnpm build"
   },
   "dependencies": {
-    "flatbuffers": "24.3.25",
-    "ws": "^8.22.0"
+    "flatbuffers": "24.3.25"
   },
   "devDependencies": {
     "@types/node": "^24.9.2",
@@ -94,7 +93,8 @@
     "fake-indexeddb": "6.0.0",
     "tsup": "^8.5.0",
     "typescript": "^5.9.3",
-    "vitest": "^4.0.6"
+    "vitest": "^4.0.6",
+    "ws": "^8.22.0"
   },
   "keywords": [
     "realtime",
@@ -109,5 +109,13 @@
     "type": "git",
     "url": "https://github.com/Folkways/folkways-js.git",
     "directory": "packages/realtime"
+  },
+  "peerDependencies": {
+    "ws": "^8.18.0"
+  },
+  "peerDependenciesMeta": {
+    "ws": {
+      "optional": true
+    }
   }
 }

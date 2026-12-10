@@ -1,7 +1,7 @@
 import { type StreamCloseEvent, type StreamConnection, type StreamTransport, TransportError } from './types';
+import type { Buffer } from 'node:buffer';
 import type { TLSSocket } from 'node:tls';
 import type { ClientRequest } from 'node:http';
-import type NodeWebSocket from 'ws';
 
 /**
  * An event handler declared with method syntax, so its parameter is checked
@@ -24,6 +24,15 @@ export interface WebSocketLike {
 }
 
 export type WebSocketConstructor = new (url: string) => WebSocketLike;
+
+type NodeWebSocketConstructor = new (
+  url: string,
+  options?: {
+    agent?: false;
+    session?: Buffer;
+    finishRequest?: (request: ClientRequest) => void;
+  },
+) => WebSocketLike;
 
 const OPEN = 1;
 
@@ -106,12 +115,12 @@ export class WebSocketTransport implements StreamTransport {
   constructor(private readonly impl?: WebSocketConstructor, private readonly tlsSessionReuse = true) {}
 
   available(): boolean {
-    return !!this.impl || isNode() || typeof globalThis.WebSocket === 'function';
+    return !!this.impl || typeof globalThis.WebSocket === 'function';
   }
 
   private create(Ctor: WebSocketConstructor, url: string): WebSocketLike {
-    if (!isNode() || !url.startsWith('wss:') || !('terminate' in Ctor.prototype)) return new Ctor(url);
-    const Ws = Ctor as typeof NodeWebSocket;
+    if (!isNode() || !url.startsWith('wss:') || !Ctor.prototype || !('terminate' in Ctor.prototype)) return new Ctor(url);
+    const Ws = Ctor as NodeWebSocketConstructor;
     // Own the cache per transport. The global HTTPS agent would otherwise keep its own tickets.
     if (!this.tlsSessionReuse) return new Ws(url, { agent: false });
     const { hostname } = new URL(url);
@@ -129,7 +138,7 @@ export class WebSocketTransport implements StreamTransport {
   }
 
   async connect(url: string, signal?: AbortSignal): Promise<StreamConnection> {
-    const Ctor = this.impl ?? (isNode() ? (await import('ws')).default : globalThis.WebSocket);
+    const Ctor = this.impl ?? globalThis.WebSocket;
     if (!Ctor) return Promise.reject(new TransportError('no WebSocket implementation in this runtime'));
     return new Promise<StreamConnection>((resolve, reject) => {
       if (signal?.aborted) {

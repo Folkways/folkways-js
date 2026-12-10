@@ -100,9 +100,6 @@ importers:
       flatbuffers:
         specifier: 24.3.25
         version: 24.3.25
-      ws:
-        specifier: ^8.22.0
-        version: 8.22.0
     devDependencies:
       '@types/node':
         specifier: ^24.9.2
@@ -122,6 +119,16 @@ importers:
       vitest:
         specifier: ^4.0.6
         version: 4.0.6(@types/node@24.9.2)(tsx@4.23.15)
+      ws:
+        specifier: ^8.22.0
+        version: 8.22.0
+    peerDependencies:
+      ws:
+        specifier: ^8.18.0
+        version: 8.22.0
+    peerDependenciesMeta:
+      ws:
+        optional: true
 
 packages:
 

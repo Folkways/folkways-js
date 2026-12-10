@@ -15,7 +15,16 @@ const b64url = (s: string | Buffer) => Buffer.from(s).toString('base64url');
 /** Signs a test token with an ephemeral fixture key or explicit test credentials. */
 export function mintToken(
   sub: string,
-  opts: { ttlSecs?: number; cap?: Capability[]; seg?: string; kid?: string; now?: number; privateKey?: string } = {},
+  opts: {
+    ttlSecs?: number;
+    cap?: Capability[];
+    seg?: string;
+    kid?: string;
+    now?: number;
+    privateKey?: string;
+    presence?: boolean;
+    akid?: string;
+  } = {},
 ): string {
   const now = Math.floor((opts.now ?? Date.now()) / 1000);
   const header = { alg: 'EdDSA', typ: 'JWT', kid: opts.kid ?? DEV_KID };
@@ -25,6 +34,8 @@ export function mintToken(
     iat: now,
     exp: now + (opts.ttlSecs ?? 600),
     cap: opts.cap ?? [{ topic: '>', ops: ['publish', 'subscribe', 'signal'] }],
+    ...(opts.presence === undefined ? {} : { presence: opts.presence }),
+    ...(opts.akid === undefined ? {} : { akid: opts.akid }),
   };
   const input = `${b64url(JSON.stringify(header))}.${b64url(JSON.stringify(claims))}`;
   return `${input}.${b64url(sign(null, Buffer.from(input), opts.privateKey ?? TEST_KEY))}`;

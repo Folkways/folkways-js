@@ -130,18 +130,17 @@ describe('WebSocketTransport', () => {
     await expect(q).rejects.toMatchObject({ aborted: true });
   });
 
-  it('supplies a Node constructor and uses the provided or native constructor in browsers', () => {
-    const g = globalThis as { WebSocket?: unknown };
-    const saved = g.WebSocket;
-    g.WebSocket = undefined;
+  it('reports availability only when a supplied or native constructor exists', async () => {
+    vi.stubGlobal('WebSocket', undefined);
     try {
-      expect(new WebSocketTransport().available()).toBe(true);
-      vi.stubGlobal('window', {});
-      expect(new WebSocketTransport().available()).toBe(false);
+      const missing = new WebSocketTransport();
+      expect(missing.available()).toBe(false);
+      await expect(missing.connect('ws://fake/v1/ws')).rejects.toBeInstanceOf(TransportError);
       expect(new WebSocketTransport(FakeWs).available()).toBe(true);
+      vi.stubGlobal('WebSocket', FakeWs);
+      expect(new WebSocketTransport().available()).toBe(true);
     } finally {
       vi.unstubAllGlobals();
-      g.WebSocket = saved;
     }
   });
 });

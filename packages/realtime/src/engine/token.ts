@@ -37,6 +37,10 @@ export interface PeekedClaims {
   /** Segment id. */
   seg?: string;
   kind?: string;
+  /** Whether the identity is visible in presence. */
+  presence?: boolean;
+  /** API key id on node-issued tokens. */
+  akid?: string;
   /** Rights: topic patterns and ops. */
   cap?: { topic: string; ops: string[] }[];
 }
@@ -51,6 +55,8 @@ export function peekJwt(token: string): PeekedClaims {
     if (typeof claims.sub === 'string') out.sub = claims.sub;
     if (typeof claims.seg === 'string') out.seg = claims.seg;
     if (typeof claims.kind === 'string') out.kind = claims.kind;
+    if (typeof claims.presence === 'boolean') out.presence = claims.presence;
+    if (typeof claims.akid === 'string') out.akid = claims.akid;
     if (Array.isArray(claims.cap)) {
       out.cap = claims.cap
         .filter((c): c is { topic: string; ops: unknown[] } => !!c && typeof c.topic === 'string' && Array.isArray(c.ops))

@@ -67,6 +67,7 @@ export class SocketSession implements Session {
   private nextCorr = 1n;
   private readonly pending = new Map<bigint, Pending>();
   private readonly retrySubscriptions = new Map<TopicEntry, ReturnType<typeof setTimeout>>();
+  private readonly subscriptionBackoffs = new Map<TopicEntry, Backoff>();
   private outq: QueuedFrame[] = [];
   private flushScheduled = false;
   private waiter?: { resolve: (msg: Extract<ServerMsg, { type: 'welcome' }>) => void; reject: (e: Error) => void };
@@ -78,6 +79,8 @@ export class SocketSession implements Session {
   private earlyFrames?: ServerFrame[];
   private earlyBytes = 0;
   private heartbeat?: ReturnType<typeof setTimeout>;
+  private heartbeatBaseIdleMs = 0;
+  private heartbeatIdleMs = 0;
   private ackTimer?: ReturnType<typeof setInterval>;
   private refreshing = false;
   private activeToken?: string;
@@ -266,6 +269,9 @@ export class SocketSession implements Session {
       clearTimeout(timer);
       this.retrySubscriptions.delete(entry);
     }
+    for (const entry of this.subscriptionBackoffs.keys()) {
+      if (entry.removed || entry.ending) this.subscriptionBackoffs.delete(entry);
+    }
     for (const e of registry.drainUnsubscribes()) {
       const topic = e.topicId !== undefined && e.wire === 'active' ? { id: e.topicId } : { name: e.name };
       const corr = this.corr();
@@ -341,6 +347,9 @@ export class SocketSession implements Session {
   private onPacket(bytes: Uint8Array): void {
     if (this.ended) return;
     this.lastInbound = Date.now();
+    if (this.unanswered > 0 && this.heartbeatBaseIdleMs > 0) {
+      this.heartbeatIdleMs = Math.round(this.heartbeatBaseIdleMs * (0.8 + 0.4 * Math.random()));
+    }
     this.unanswered = 0;
     let frames: ServerFrame[];
     try {
@@ -415,12 +424,16 @@ export class SocketSession implements Session {
         const p = corr ? this.pending.get(corr) : undefined;
         if (p?.kind === 'subscribe') {
           this.settle(corr, p);
+          this.subscriptionBackoffs.get(p.entry)?.reset();
           registry.onSubAck(p.entry, msg);
           return;
         }
         // After a Gap took the corr, the SubAck follows with corr 0.
         const entry = registry.byTopicId(msg.topicId);
-        if (entry) registry.onSubAck(entry, msg);
+        if (entry) {
+          this.subscriptionBackoffs.get(entry)?.reset();
+          registry.onSubAck(entry, msg);
+        }
         return;
       }
       case 'gap': {
@@ -475,8 +488,15 @@ export class SocketSession implements Session {
         const err = opError(msg.code, msg.message, msg.retryAfterMs, msg.topicId);
         if (this.host.registry.onSubscribeError(p.entry, err)) {
           const floor = err.retryAfterMs ?? 0;
-          const delay = err.retry === 'backoff' || floor > 0
-            ? new Backoff({ initialDelayMs: 1_000, maxDelayMs: 30_000 }).next(Math.max(1_000, floor)) : 0;
+          let delay = 0;
+          if (err.retry === 'backoff' || floor > 0) {
+            let backoff = this.subscriptionBackoffs.get(p.entry);
+            if (!backoff) {
+              backoff = new Backoff({ initialDelayMs: 1_000, maxDelayMs: 30_000 });
+              this.subscriptionBackoffs.set(p.entry, backoff);
+            }
+            delay = backoff.next(Math.max(1_000, floor));
+          }
           this.retrySubscriptions.set(p.entry, setTimeout(() => {
             this.retrySubscriptions.delete(p.entry);
             this.syncSubscriptions();
@@ -506,12 +526,15 @@ export class SocketSession implements Session {
 
   private startTimers(): void {
     const hb = Math.max(100, this.limits.heartbeatMs || DEFAULT_LIMITS.heartbeatMs);
-    const idle = Math.min(hb, this.opts.pingIntervalMs);
+    this.heartbeatBaseIdleMs = Math.min(hb, this.opts.pingIntervalMs);
+    this.heartbeatIdleMs = Math.round(this.heartbeatBaseIdleMs * (0.8 + 0.4 * Math.random()));
     const reply = Math.max(1, this.opts.pongTimeoutMs);
     this.lastPing.at = Date.now();
     const probe = () => {
       const now = Date.now();
-      const due = this.unanswered ? this.lastPing.at + reply : Math.min(this.lastInbound + idle, this.lastPing.at + hb);
+      const due = this.unanswered
+        ? this.lastPing.at + reply
+        : Math.min(this.lastInbound + this.heartbeatIdleMs, this.lastPing.at + hb);
       if (now < due) {
         this.heartbeat = setTimeout(probe, due - now);
         return;
@@ -525,7 +548,7 @@ export class SocketSession implements Session {
       this.enqueue({ frame: { corr: 0n, msg: { type: 'ping', nonce: this.lastPing.nonce, tsMs: now } } });
       this.heartbeat = setTimeout(probe, reply);
     };
-    this.heartbeat = setTimeout(probe, idle);
+    this.heartbeat = setTimeout(probe, this.heartbeatIdleMs);
     if (this.opts.cursorAckIntervalMs > 0) {
       this.ackTimer = setInterval(() => {
         const acks = this.host.registry.takeCursorHints();
@@ -635,6 +658,9 @@ export class SocketSession implements Session {
     clearInterval(this.ackTimer);
     for (const timer of this.retrySubscriptions.values()) clearTimeout(timer);
     this.retrySubscriptions.clear();
+    this.subscriptionBackoffs.clear();
+    this.heartbeatBaseIdleMs = 0;
+    this.heartbeatIdleMs = 0;
     for (const [, p] of this.pending) {
       if (p.kind === 'subscribe') clearTimeout(p.timer);
       if (p.kind === 'reauth') {
