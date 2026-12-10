@@ -72,7 +72,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "tsup --config tsup.base.config.ts && tsup --config tsup.iife.config.ts",
+    "build": "tsup --config tsup.base.config.ts && tsup --config tsup.iife.config.ts && node scripts/check-bundles.mjs",
     "dev": "tsup --config tsup.base.config.ts --watch --sourcemap",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -109,5 +109,13 @@
     "type": "git",
     "url": "https://github.com/Folkways/folkways-js.git",
     "directory": "packages/realtime"
+  },
+  "peerDependencies": {
+    "ws": "^8.18.0"
+  },
+  "peerDependenciesMeta": {
+    "ws": {
+      "optional": true
+    }
   }
 }

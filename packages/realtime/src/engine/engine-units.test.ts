@@ -21,6 +21,21 @@ import { TokenManager, authUrlProvider, peekJwt, publishableKeyProvider } from '
 import { resolveOptions } from '../api/options';
 
 describe('Backoff', () => {
+  it('spreads 10,000 simultaneous disconnects across the entire first second', () => {
+    let seed = 358;
+    const random = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 2 ** 32;
+    };
+    const counts = Array<number>(10).fill(0);
+    for (let i = 0; i < 10_000; i++) {
+      const delay = new Backoff({ initialDelayMs: 1_000, maxDelayMs: 30_000 }, random).next();
+      counts[Math.floor(delay / 100)]!++;
+    }
+    expect(counts).toHaveLength(10);
+    for (const count of counts) expect(count).toBeGreaterThan(850);
+    for (const count of counts) expect(count).toBeLessThan(1150);
+  });
   it('grows exponentially with full jitter, capped, floored at retry_after', () => {
     const b = new Backoff({ initialDelayMs: 100, maxDelayMs: 1_000 }, () => 0.999);
     expect([b.next(), b.next(), b.next(), b.next(), b.next()]).toEqual([99, 199, 399, 799, 999]);
@@ -29,16 +44,24 @@ describe('Backoff', () => {
     expect(b.next()).toBe(99);
   });
 
-  it('waits at least retry_after, plus jitter of up to min(cap, retry_after), so a herd spreads out', () => {
+  it('waits at least retry_after and grows jitter above the floor without exceeding the delay budget', () => {
     const half = new Backoff({ initialDelayMs: 100, maxDelayMs: 1_000 }, () => 0.5);
-    // Caps 100, 200, 400, 800: the jitter grows with them but never past the floor itself.
-    expect([half.next(400), half.next(400), half.next(400), half.next(400)]).toEqual([450, 500, 600, 600]);
+    // Caps 100, 200, 400, 800; the available room above the floor is 600 ms.
+    expect([half.next(400), half.next(400), half.next(400), half.next(400)]).toEqual([450, 500, 600, 700]);
     const most = new Backoff({ initialDelayMs: 500, maxDelayMs: 30_000 }, () => 0.999);
     expect(most.next(5_000)).toBe(5_499);
     const many = Array.from({ length: 200 }, () => new Backoff({ initialDelayMs: 500, maxDelayMs: 30_000 }).next(5_000));
     expect(Math.min(...many)).toBeGreaterThanOrEqual(5_000);
     expect(Math.max(...many)).toBeLessThan(5_500);
     expect(new Set(many).size).toBeGreaterThan(50);
+  });
+
+  it('grows jitter above a small server retry hint over repeated attempts', () => {
+    const backoff = new Backoff({ initialDelayMs: 100, maxDelayMs: 10_000 }, () => 0.999);
+    const waits = Array.from({ length: 10 }, () => backoff.next(50));
+    expect(waits[0]).toBe(149);
+    expect(waits[9]).toBeGreaterThanOrEqual(8_000);
+    expect(waits.every((wait) => wait >= 50 && wait <= 10_050)).toBe(true);
   });
 });
 
@@ -133,9 +156,14 @@ describe('httpReachable', () => {
 });
 
 describe('TokenManager', () => {
-  it('reads exp and sub from a JWT', () => {
-    const t = mintToken('carol', { ttlSecs: 300, now: 1_700_000_000_000 });
-    expect(peekJwt(t)).toMatchObject({ exp: 1_700_000_300_000, sub: 'carol' });
+  it('reads exp, sub, presence and API key id from a JWT', () => {
+    const t = mintToken('carol', { ttlSecs: 300, now: 1_700_000_000_000, presence: false, akid: 'api-key-1' });
+    expect(peekJwt(t)).toMatchObject({
+      exp: 1_700_000_300_000,
+      sub: 'carol',
+      presence: false,
+      akid: 'api-key-1',
+    });
     expect(peekJwt('garbage')).toEqual({});
   });
 
@@ -466,42 +494,53 @@ describe('PublishQueue', () => {
 
     it('retries RateLimited after retry_after_ms without using up retries, until the deadline', async () => {
       vi.useFakeTimers();
-      const { q, sent } = queue({ timeoutMs: 10_000 });
-      const p = q.submit('t/x', body, true);
-      await vi.advanceTimersByTimeAsync(0);
-      for (let i = 0; i < 5; i++) {
-        q.failed(sent[i]![0]!, new RealtimeError(Code.RateLimited, { retryAfterMs: 300 }));
-        await vi.advanceTimersByTimeAsync(299);
-        expect(sent).toHaveLength(i + 1); // never before retry_after_ms
-        await vi.advanceTimersByTimeAsync(301); // floor + at most min(cap, floor) of jitter
-        expect(sent).toHaveLength(i + 2);
+      const rng = vi.spyOn(Math, 'random').mockReturnValue(0.999);
+      try {
+        const { q, sent } = queue({ timeoutMs: 10_000 });
+        const p = q.submit('t/x', body, true);
+        await vi.advanceTimersByTimeAsync(0);
+        for (let i = 0; i < 5; i++) {
+          q.failed(sent[i]![0]!, new RealtimeError(Code.RateLimited, { retryAfterMs: 300 }));
+          await vi.advanceTimersByTimeAsync(299);
+          expect(sent).toHaveLength(i + 1); // never before retry_after_ms
+          const cap = Math.min(5_000, 250 * 2 ** i);
+          await vi.advanceTimersByTimeAsync(cap + 1); // floor + growing jitter, bounded by maxDelayMs
+          expect(sent).toHaveLength(i + 2);
+        }
+        // Same publish (and so the same idempotency key) every time; 5 retries > retries: 2.
+        expect(new Set(sent.flat())).toEqual(new Set([sent[0]![0]]));
+        q.acked(sent[5]![0]!, ack);
+        await expect(p).resolves.toEqual(ack);
+      } finally {
+        rng.mockRestore();
       }
-      // Same publish (and so the same idempotency key) every time; 5 retries > retries: 2.
-      expect(new Set(sent.flat())).toEqual(new Set([sent[0]![0]]));
-      q.acked(sent[5]![0]!, ack);
-      await expect(p).resolves.toEqual(ack);
     });
 
     it('still bounds other backoff codes by retries, and RateLimited by the deadline', async () => {
       vi.useFakeTimers();
-      const { q, sent } = queue({ timeoutMs: 2_000 });
-      const p = q.submit('t/x', body, true);
-      const pe = expect(p).rejects.toMatchObject({ code: Code.QuotaExceeded, topic: 't/x' });
-      await vi.advanceTimersByTimeAsync(0);
-      for (let i = 0; i < 3; i++) {
-        q.failed(sent[i]![0]!, new RealtimeError(Code.QuotaExceeded, { retryAfterMs: 10 }));
-        await vi.advanceTimersByTimeAsync(100);
-      }
-      await pe;
-      expect(sent).toHaveLength(3); // the first send and retries: 2
+      const rng = vi.spyOn(Math, 'random').mockReturnValue(0.999);
+      try {
+        const { q, sent } = queue({ timeoutMs: 2_000 });
+        const p = q.submit('t/x', body, true);
+        const pe = expect(p).rejects.toMatchObject({ code: Code.QuotaExceeded, topic: 't/x' });
+        await vi.advanceTimersByTimeAsync(0);
+        for (let i = 0; i < 3; i++) {
+          q.failed(sent[i]![0]!, new RealtimeError(Code.QuotaExceeded, { retryAfterMs: 10 }));
+          if (i < 2) await vi.advanceTimersByTimeAsync(10 + Math.min(5_000, 250 * 2 ** i));
+        }
+        await pe;
+        expect(sent).toHaveLength(3); // the first send and retries: 2
 
-      const r = q.submit('t/x', body, true);
-      const re = expect(r).rejects.toMatchObject({ code: Code.Timeout, local: true });
-      await vi.advanceTimersByTimeAsync(0);
-      q.failed(sent[3]![0]!, new RealtimeError(Code.RateLimited, { retryAfterMs: 5_000 }));
-      await vi.advanceTimersByTimeAsync(2_000);
-      await re;
-      expect(sent).toHaveLength(4);
+        const r = q.submit('t/x', body, true);
+        const re = expect(r).rejects.toMatchObject({ code: Code.Timeout, local: true });
+        await vi.advanceTimersByTimeAsync(0);
+        q.failed(sent[3]![0]!, new RealtimeError(Code.RateLimited, { retryAfterMs: 5_000 }));
+        await vi.advanceTimersByTimeAsync(2_000);
+        await re;
+        expect(sent).toHaveLength(4);
+      } finally {
+        rng.mockRestore();
+      }
     });
 
     it('sends in one batch per interval while throttled, and at once again on Resume', async () => {

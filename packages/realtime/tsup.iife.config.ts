@@ -12,5 +12,6 @@ export default defineConfig({
   clean: false,
   minify: true,
   splitting: false,
+  external: ['ws'],
   outDir: 'dist',
 });

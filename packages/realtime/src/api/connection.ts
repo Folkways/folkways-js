@@ -2,6 +2,7 @@ import type { ConnectionState as EngineState, Engine } from '../engine';
 import { Emitter } from '../shared/emitter';
 import type { RealtimeError } from '../shared/errors';
 import { Live } from './live';
+import { format128 } from '../shared/random';
 import type { Connection, ConnectionEvents, ConnectionSnapshot, ConnectionState, FlowState } from './types';
 
 /** `client.connection`: one connection for the whole segment. */
@@ -18,6 +19,7 @@ export class RealtimeConnection extends Emitter<ConnectionEvents> implements Con
       this.emit('change', { current, previous, reason });
     });
     engine.on('connected', () => this.live.set(this.snapshot(null)));
+    engine.on('reconnected', () => this.emit('reconnected', { resumed: this.resumed, sessionId: this.sessionId }));
     engine.on('flow', (state, retryAfterMs) => {
       this.live.set(this.snapshot(this.error));
       this.emit('flow', { state, retryAfterMs });
@@ -30,6 +32,15 @@ export class RealtimeConnection extends Emitter<ConnectionEvents> implements Con
 
   get transport() {
     return this.engine.transport;
+  }
+
+  get resumed(): boolean {
+    return this.engine.transport === 'websocket' && this.engine.info?.resumed === true;
+  }
+
+  get sessionId(): string | null {
+    const id = this.engine.info?.sessionId;
+    return this.engine.transport === 'websocket' && id ? format128(id) : null;
   }
 
   get error(): RealtimeError | null {
@@ -55,6 +66,6 @@ export class RealtimeConnection extends Emitter<ConnectionEvents> implements Con
   }
 
   private snapshot(error: RealtimeError | null): ConnectionSnapshot {
-    return Object.freeze({ state: this.engine.state, transport: this.engine.transport, error, flow: this.engine.flow });
+    return Object.freeze({ state: this.engine.state, transport: this.engine.transport, error, flow: this.engine.flow, resumed: this.resumed, sessionId: this.sessionId });
   }
 }

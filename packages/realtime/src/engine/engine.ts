@@ -1,4 +1,4 @@
-import { Code, isFatalCloseCode } from '../shared/codes';
+import { Code, isFatalCloseCode, isRejectedToken } from '../shared/codes';
 import { Emitter } from '../shared/emitter';
 import { RealtimeError, localError } from '../shared/errors';
 import type { Logger } from '../shared/logger';
@@ -25,19 +25,21 @@ import { type FlowState, PublishQueue } from './publish-queue';
 import { TransportSelector } from './selector';
 import type { CloseInfo, Session, SessionHost, SessionInfo } from './session';
 import { SocketSession } from './socket-session';
+import { SessionResume } from './session-resume';
 import {
   type DeliveredEvent,
   type StoredValue,
   type SubscribeSpec,
   type TopicListener,
   SubscriptionRegistry,
+  DEFAULT_INBOUND_LIMITS,
   TopicEntry,
 } from './subscriptions';
 import { type TokenSource, TokenManager, peekJwt } from './token';
 
 /**
- * `offline`: reconnecting has failed for `offlineAfterMs`; retries go on at
- * the maximum delay but publishes stop waiting. `failed`: a fatal error;
+ * `offline`: reconnecting has failed for `offlineAfterMs`; retries continue
+ * with capped jitter but publishes stop waiting. `failed`: a fatal error;
  * `start()` again (usually after a new token) reconnects. `closed`: `close()`.
  */
 export type ConnectionState = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'offline' | 'failed' | 'closed';
@@ -66,6 +68,10 @@ export interface EngineConfig {
   offlineAfterMs: number;
   /** While on HTTP after a fallback, try WebSocket again this often; 0 never. */
   webSocketRetryMs: number;
+  sessionResume: boolean;
+  tlsSessionReuse: boolean;
+  pingIntervalMs: number;
+  maxMissedPongs: number;
   pongTimeoutMs: number;
   cursorAckIntervalMs: number;
   offlineQueueMax: number;
@@ -99,6 +105,7 @@ export interface ReconnectInfo {
 export type EngineEvents = {
   state: (state: ConnectionState, previous: ConnectionState, reason?: RealtimeError) => void;
   connected: (info: SessionInfo) => void;
+  reconnected: (info: SessionInfo) => void;
   disconnected: (info: CloseInfo) => void;
   reconnecting: (info: ReconnectInfo) => void;
   error: (err: RealtimeError) => void;
@@ -143,6 +150,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
 
   private stateValue: ConnectionState = 'idle';
   private session?: Session;
+  private opening?: Session;
   private sessionInfo?: SessionInfo;
   private readonly selector: TransportSelector;
   private readonly ws: StreamTransport;
@@ -168,6 +176,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
   private clockOffset = 0;
   private bestRtt = Number.POSITIVE_INFINITY;
   private everConnected = false;
+  private readonly resume: SessionResume;
   private readonly removeWakeListeners: () => void;
 
   constructor(private readonly cfg: EngineConfig) {
@@ -175,9 +184,10 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.log = cfg.logger;
     this.requestTimeoutMs = cfg.requestTimeoutMs;
     this.tokens = new TokenManager(cfg.token);
+    this.resume = new SessionResume(cfg.sessionResume, () => this.serverNow());
     this.store = new ScopedStore(cfg.store, cfg.logger);
     if (this.tokens.current) this.scopeFromToken(this.tokens.current);
-    this.ws = cfg.streamTransport ?? new WebSocketTransport(cfg.webSocket);
+    this.ws = cfg.streamTransport ?? new WebSocketTransport(cfg.webSocket, cfg.tlsSessionReuse);
     this.http = cfg.requestTransport ?? new HttpTransport(cfg.fetch);
     this.registry = new SubscriptionRegistry({
       cursorStore: this.store.cursors(),
@@ -317,10 +327,12 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     }
     this.stopped = true;
     this.closedForGood = true;
+    this.resume.clear();
     const err = localError(Code.ClientClosed, 'client closed');
     this.fatalError = err;
     clearTimeout(this.wsProbe);
     this.session?.close(Code.ClientClosed, 'client closed');
+    this.opening?.close(Code.ClientClosed, 'client closed');
     this.stopController.abort();
     this.wakeController.abort();
     this.removeWakeListeners();
@@ -364,10 +376,16 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     }
     this.tokens.setSource(source);
     this.tokens.adopt(token);
+    this.resume.retainFor(token);
     this.revocationBlocked = false;
     const previous = info?.identity;
     const sameIdentity = !info || info.anonymous || claims.sub === undefined || claims.sub === previous;
     if (sameIdentity) {
+      if (info?.anonymous && claims.sub) this.resume.clear();
+      if (this.opening) {
+        this.switching = true;
+        this.opening.close(Code.Ok, 'token updated during handshake');
+      }
       if (this.stateValue === 'connected' && this.session) {
         await this.session.reauth(token);
         if (claims.exp) this.tokens.setExpiry(claims.exp);
@@ -386,6 +404,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
       return;
     }
     this.log.info('identity changed; reconnecting');
+    this.resume.clear();
     const err = localError(Code.IdentityChanged, 'the token is for another identity');
     this.changingIdentity = true;
     try {
@@ -400,9 +419,10 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
       await this.store.wipe(old);
       if (this.closedForGood) throw localError(Code.ClientClosed, 'client closed');
       this.scopeFromToken(token);
-      if (this.session && this.stateValue === 'connected') {
+      const active = this.session ?? this.opening;
+      if (active) {
         this.switching = true;
-        this.session.close(Code.Ok, 'identity changed');
+        active.close(Code.Ok, 'identity changed');
       }
     } catch (cause) {
       this.fail(localError(Code.IdentityChanged, 'identity transition failed'));
@@ -525,45 +545,35 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
   // ------------------------------------------------------------- loop
 
   private async run(): Promise<void> {
-    const rc = this.cfg.reconnect || { initialDelayMs: 500, maxDelayMs: 30_000, maxAttempts: 0 };
+    const rc = this.cfg.reconnect || { initialDelayMs: 1_000, maxDelayMs: 30_000, maxAttempts: 0 };
     const backoff = new Backoff(rc);
     let failures = 0;
-    let invalidStreak = 0;
     let authRetried = false;
 
-    const decide = (err: RealtimeError, countsTowardFallback: boolean): Decision => {
-      if (err.code === Code.AuthRevoked) return { fatal: err, delayMs: 0 };
-      if (countsTowardFallback && this.selector.transportFailed()) {
-        return { delayMs: 0 };
-      }
+    const decide = (err: RealtimeError, countsTowardFallback: boolean, reconnectHello = false): Decision => {
       const { code } = err;
+      if (err.local && code === Code.FrameTooLarge) return { fatal: err, delayMs: 0 };
+      if (authRetried && err.local && code === Code.AuthRequired) return { fatal: err, delayMs: 0 };
+      if (!err.local && (isRejectedToken(code) || code === Code.AuthRequired)) {
+        this.resume.clear();
+        if (authRetried || !this.tokens.refreshable || (code === Code.AuthRevoked && !reconnectHello)) {
+          return { fatal: err, delayMs: 0 };
+        }
+        authRetried = true;
+        this.tokens.retryRejected();
+        return { delayMs: err.retryAfterMs ? backoff.next(err.retryAfterMs) : 0 };
+      }
+      if (countsTowardFallback && this.selector.transportFailed()) {
+        return { delayMs: err.retryAfterMs ? backoff.next(err.retryAfterMs) : 0 };
+      }
       if (code === Code.ClientClosed) return { fatal: err, delayMs: 0 };
-      if (code === Code.AuthInvalid && !err.local) {
-        if (this.tokens.refreshable && invalidStreak === 0) {
-          invalidStreak++;
-          this.tokens.invalidate();
-          return { delayMs: 0 };
-        }
-        return { fatal: err, delayMs: 0 };
-      }
-      if ((code === Code.AuthExpired || code === Code.AuthRequired) && !err.local) {
-        if (!this.tokens.refreshable) return { fatal: err, delayMs: 0 };
-        this.tokens.invalidate();
-        if (!authRetried) {
-          authRetried = true;
-          return { delayMs: 0 };
-        }
-      }
       if (isFatalCloseCode(code) && !err.local) return { fatal: err, delayMs: 0 };
       failures++;
       if (this.cfg.reconnect === false || failures > rc.maxAttempts) {
         return { fatal: err, delayMs: 0 };
       }
-      if (code === Code.Draining) {
-        // Another node takes over: reconnect soon, without growing the backoff.
-        return { delayMs: err.retryAfterMs ?? Math.floor(Math.random() * 1_000) };
-      }
-      return { delayMs: backoff.next(err.retryAfterMs ?? 0) };
+      const floor = err.retryAfterMs ?? 0;
+      return { delayMs: backoff.next(floor, code === Code.Draining && floor > 0 ? floor : rc.initialDelayMs) };
     };
 
     while (!this.stopped) {
@@ -579,30 +589,44 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
       }
       if (this.stateValue !== 'offline') this.setState(this.everConnected ? 'reconnecting' : 'connecting');
       const session = this.createSession(kind);
+      this.opening = session;
       this.log.debug('connecting', { transport: kind });
       let info: SessionInfo;
       try {
         info = await session.open(this.stopController.signal);
       } catch (e) {
+        this.opening = undefined;
         session.close(Code.ClientClosed, 'open failed');
+        this.registry.sessionLost();
         if (this.stopped) return;
+        if (this.switching) {
+          this.switching = false;
+          continue;
+        }
         const transportFailure = e instanceof TransportError;
         const err =
           e instanceof RealtimeError
             ? e
             : localError(Code.Unavailable, e instanceof Error ? e.message : 'connection failed', e);
         this.log.warn('connection attempt failed', { transport: kind, code: err.codeName, reason: err.message });
-        const d = decide(err, await this.countsTowardFallback(transportFailure, kind));
+        const d = decide(err, await this.countsTowardFallback(transportFailure, kind), this.everConnected && kind === 'websocket');
         if (d.fatal) {
           this.fail(d.fatal);
           return;
         }
         await this.pause(d.delayMs, failures, err);
         continue;
+      } finally {
+        this.opening = undefined;
       }
       if (this.stopped) {
         session.close(Code.ClientClosed, 'client closed');
         return;
+      }
+      if (this.switching) {
+        this.switching = false;
+        this.registry.sessionLost();
+        continue;
       }
 
       // ---- connected
@@ -610,23 +634,26 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
       this.sessionInfo = info;
       this.bestRtt = Number.POSITIVE_INFINITY;
       this.downSince = undefined;
-      backoff.reset();
+      const connectedAt = Date.now();
       failures = 0;
-      invalidStreak = 0;
       authRetried = false;
       this.selector.opened();
+      const reconnect = this.everConnected;
       this.everConnected = true;
       this.scopeFromInfo(info);
       void this.store.prune(info.capabilities).catch((err) => this.log.warn('store prune failed', { err }));
       this.log.info('connected', { transport: kind, identity: info.identity, server: info.server });
       this.setState('connected');
       this.emit('connected', info);
+      if (reconnect) this.emit('reconnected', info);
+      session.syncSubscriptions();
       this.resolveWaiters();
       void this.restoreOutbox();
       this.publishes.flush();
       this.scheduleWebSocketRetry();
 
       const closed = await session.closed;
+      if (Date.now() - connectedAt >= 60_000) backoff.reset();
       clearTimeout(this.wsProbe);
       this.session = undefined;
       this.downSince = Date.now();
@@ -711,6 +738,12 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
         device: this.cfg.device,
         openTimeoutMs: this.cfg.openTimeoutMs,
         pongTimeoutMs: this.cfg.pongTimeoutMs,
+        pingIntervalMs: this.cfg.pingIntervalMs,
+        maxMissedPongs: this.cfg.maxMissedPongs,
+        reconnect: this.everConnected,
+        previousLimits: this.sessionInfo?.limits,
+        resume: this.resume,
+        inbound: this.cfg.inbound ?? DEFAULT_INBOUND_LIMITS,
         cursorAckIntervalMs: this.cfg.cursorAckIntervalMs,
       });
     }
@@ -722,12 +755,12 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
 
   private async pause(delayMs: number, attempt: number, error: RealtimeError): Promise<void> {
     this.checkOffline(error);
-    if (this.stateValue === 'offline' && this.cfg.reconnect) delayMs = Math.max(delayMs, this.cfg.reconnect.maxDelayMs);
     if (delayMs <= 0 || this.stopped) return;
     this.emit('reconnecting', { attempt, delayMs, error });
     this.log.debug('reconnecting after delay', { delayMs, attempt });
     if (this.wakeController.signal.aborted) this.wakeController = new AbortController();
-    await sleep(delayMs, this.wakeController.signal);
+    // Online/visibility signals can shorten local backoff. Preserve the whole server-directed wait, including its jitter.
+    await sleep(delayMs, error.retryAfterMs ? this.stopController.signal : this.wakeController.signal);
     if (this.wakeController.signal.aborted && !this.stopped) this.wakeController = new AbortController();
   }
 
@@ -749,6 +782,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.log.error('connection failed', { code: err.codeName, reason: err.message });
     this.stopped = true;
     this.fatalError = err;
+    this.resume.clear();
     if (err.code === Code.AuthRevoked) {
       this.revocationBlocked = true;
       this.tokens.blockRevocation(err);

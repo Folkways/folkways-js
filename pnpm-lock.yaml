@@ -122,6 +122,13 @@ importers:
       ws:
         specifier: ^8.22.0
         version: 8.22.0
+    peerDependencies:
+      ws:
+        specifier: ^8.18.0
+        version: 8.22.0
+    peerDependenciesMeta:
+      ws:
+        optional: true
 
 packages:
 

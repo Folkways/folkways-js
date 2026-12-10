@@ -125,6 +125,8 @@ export interface ConnectionChange {
 }
 
 export interface ConnectionSnapshot {
+  readonly resumed: boolean;
+  readonly sessionId: string | null;
   readonly state: ConnectionState;
   readonly transport: TransportKind | null;
   readonly error: RealtimeError | null;
@@ -132,6 +134,8 @@ export interface ConnectionSnapshot {
 }
 
 export type ConnectionEvents = {
+  /** A subsequent connection has opened. HTTP has no WebSocket session id. */
+  reconnected: (info: Pick<ConnectionSnapshot, 'resumed' | 'sessionId'>) => void;
   change: (change: ConnectionChange) => void;
   /** The node throttled, paused or resumed publishing on this connection. */
   flow: (change: FlowChange) => void;
@@ -141,6 +145,8 @@ export type ConnectionEvents = {
 
 /** The client's one connection for the whole segment. */
 export interface Connection extends LiveView<ConnectionSnapshot> {
+  readonly resumed: boolean;
+  readonly sessionId: string | null;
   readonly state: ConnectionState;
   readonly transport: TransportKind | null;
   /** Why the connection failed, while `failed`. */

@@ -90,6 +90,9 @@ export class FakeConn implements StreamConnection {
       identity?: string;
       limits?: Partial<Limits>;
       expiresAtMs?: number;
+      resumed?: boolean;
+      resumeToken?: Uint8Array;
+      sessionId?: { hi: bigint; lo: bigint };
       features?: string[];
       anonymous?: boolean;
       segmentId?: string;
@@ -103,8 +106,9 @@ export class FakeConn implements StreamConnection {
       protoMinor: 0,
       server: 'fake',
       serverTimeMs: Date.now(),
-      sessionId: { hi: 1n, lo: 2n },
-      resumed: false,
+      sessionId: opts.sessionId ?? { hi: 1n, lo: 2n },
+      resumed: opts.resumed ?? false,
+      resumeToken: opts.resumeToken,
       identity: opts.identity ?? 'alice',
       expiresAtMs: opts.expiresAtMs ?? Date.now() + 600_000,
       limits: { ...DEFAULT_LIMITS, ...opts.limits },

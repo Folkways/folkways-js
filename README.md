@@ -38,9 +38,23 @@ network drops, refreshes tokens before they expire and resumes each subscription
 npm install @folkwaysio/realtime
 ```
 
-Node.js 20 has no global `WebSocket`, so pass one from the `ws` package. React Native needs a
-`crypto.getRandomValues` polyfill. [Installation](https://docs.folkways.io/docs/js-sdk/installation) covers both,
-plus the `<script>` bundle.
+Node.js 20 has no built-in global `WebSocket`: install `ws` and pass it as `webSocket` when you want TLS ticket
+reuse. Node.js 22+ has a built-in `WebSocket` and works without `ws`, but its native implementation does not expose
+TLS ticket reuse. React Native needs a `crypto.getRandomValues` polyfill. [Installation](https://docs.folkways.io/docs/js-sdk/installation)
+covers both, plus the `<script>` bundle.
+
+For Node.js 20 with TLS ticket reuse:
+
+```ts
+import WebSocket from 'ws';
+import { Realtime } from '@folkwaysio/realtime';
+
+const nodeRealtimeClient = new Realtime({
+  url: 'wss://realtime.example.com/v1/ws',
+  token: 'your-token',
+  webSocket: WebSocket,
+});
+```
 
 ## Quick start
 
@@ -103,6 +117,23 @@ await lobby.publish('message', { text: 'Hello!' });
 ```
 
 Open the app in two browsers, signed in as different users. A message sent from one shows up in both.
+
+## Reconnects and session resume
+
+On a WebSocket reconnect, the SDK sends the original sign-in token and the latest session credential in `Hello`. It includes active subscriptions by topic name and their last received cursors in that packet. Subscriptions beyond the node's packet limits follow `Welcome`. A node that accepts the credential returns a new session ID. An older node, or one with resume disabled, can authenticate the same connection normally.
+
+`client.connection.on('reconnected', ({ resumed, sessionId }) => { /* ... */ })` fires after a subsequent connection opens. Read the same fields on `client.connection` or its snapshot. HTTP connections report `false` and `null`. On a node change, ordered stream replay requires the destination to retain the requested history. A subscription's `gap` event reports an unavailable cursor.
+
+| Option | Default | Behaviour |
+| --- | --- | --- |
+| `sessionResume` | `true` | Keeps the latest credential in memory for this client. Closing the client or reloading the page discards it. Setting it to `false` still restores subscriptions from their cursors. |
+| `tlsSessionReuse` | `true` | Pass the `ws` constructor through `webSocket` to reuse TLS tickets in Node.js. Node.js 22+ works with its native `WebSocket` but does not expose ticket reuse. The receiving TLS endpoint must accept the ticket. Browsers manage TLS themselves. |
+| `pingIntervalMs` | `15_000` | Sends a ping after inbound silence, with ±20% jitter, or earlier if the node requests a shorter heartbeat. |
+| `maxMissedPongs` | `2` | Starts failover after this many unanswered probes. Each waits `pongTimeoutMs` (default `5_000`). With the defaults a silent peer is detected in about 25 seconds. |
+
+Reconnects use exponential backoff with full jitter, starting at 0–1 second and growing to 30 seconds by default. A server retry hint sets a minimum wait. Draining uses that hint as its base and spreads clients after it. A connection that stays up for 60 seconds resets the backoff.
+
+Renewing a token for the same identity and rights preserves its original handshake credential until 30 seconds before expiry. After that the SDK uses the current token for a fresh handshake. A rejected reconnect discards the credential and asks a token provider once for a replacement. A revoked token returned again by the provider ends the attempt.
 
 ## Delivery types
 

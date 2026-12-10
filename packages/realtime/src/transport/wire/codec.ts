@@ -79,6 +79,7 @@ function encodeBody(b: Builder, msg: ClientMsg): [fb.ClientBody, Offset] {
     case 'hello': {
       const h = msg.hello;
       const token = b.createString(h.token);
+      const resume = h.resumeToken?.length ? fb.Hello.createResumeTokenVector(b, h.resumeToken) : 0;
       const client = h.client ? b.createString(h.client) : 0;
       const device = h.device ? b.createString(h.device) : 0;
       const features = h.features?.length
@@ -91,6 +92,10 @@ function encodeBody(b: Builder, msg: ClientMsg): [fb.ClientBody, Offset] {
       fb.Hello.addProtoMinor(b, h.protoMinor ?? 0);
       if (client) fb.Hello.addClient(b, client);
       fb.Hello.addToken(b, token);
+      if (resume && h.resumeSession) {
+        fb.Hello.addResumeToken(b, resume);
+        fb.Hello.addResumeSession(b, fb.Uuid128.createUuid128(b, h.resumeSession.hi, h.resumeSession.lo));
+      }
       if (h.maxFrameBytes) fb.Hello.addMaxFrameBytes(b, h.maxFrameBytes);
       if (features) fb.Hello.addFeatures(b, features);
       if (device) fb.Hello.addDevice(b, device);
@@ -289,6 +294,7 @@ function decodeServerBody(f: fb.ServerFrame, total: number): ServerMsg {
     case B.Welcome: {
       const b = f.body(new fb.Welcome()) as fb.Welcome;
       const sid = b.sessionId();
+      checkLen(b.resumeTokenLength(), 1, total);
       const nf = checkLen(b.featuresLength(), 4, total);
       const features: string[] = [];
       for (let i = 0; i < nf; i++) features.push(b.features(i) ?? '');
@@ -298,6 +304,7 @@ function decodeServerBody(f: fb.ServerFrame, total: number): ServerMsg {
         server: b.server() ?? '',
         serverTimeMs: ms(b.serverTimeMs()),
         sessionId: { hi: sid?.hi() ?? 0n, lo: sid?.lo() ?? 0n },
+        resumeToken: sid ? b.resumeTokenArray() ?? undefined : undefined,
         resumed: b.resumed(),
         identity: b.identity() ?? '',
         expiresAtMs: ms(b.expiresAtMs()),
