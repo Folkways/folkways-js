@@ -49,7 +49,11 @@ For Node.js 20 with TLS ticket reuse:
 import WebSocket from 'ws';
 import { Realtime } from '@folkwaysio/realtime';
 
-const client = new Realtime({ url, token, webSocket: WebSocket });
+const nodeRealtimeClient = new Realtime({
+  url: 'wss://realtime.example.com/v1/ws',
+  token: 'your-token',
+  webSocket: WebSocket,
+});
 ```
 
 ## Quick start
