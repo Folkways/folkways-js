@@ -11,7 +11,7 @@ for (const name of outputs) {
 }
 
 const iifeBytes = statSync(new URL('index.global.js', dist)).size;
-const maxIifeBytes = 194 * 1024; // ~188.7 KiB before session resume, plus a 5 KiB allowance.
+const maxIifeBytes = 188_658 + 5 * 1024; // Base-commit raw size plus a 5 KiB allowance.
 assert(
   iifeBytes <= maxIifeBytes,
   `IIFE bundle is ${(iifeBytes / 1024).toFixed(1)} KiB; expected at most ${(maxIifeBytes / 1024).toFixed(0)} KiB`,

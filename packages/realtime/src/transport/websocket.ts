@@ -40,6 +40,9 @@ type NodeWebSocketConstructor = new (
   },
 ) => WebSocketLike;
 
+declare const __FOLKWAYS_NODE_TLS__: boolean | undefined;
+const NODE_TLS_ENABLED = typeof __FOLKWAYS_NODE_TLS__ === 'undefined' || __FOLKWAYS_NODE_TLS__;
+
 const OPEN = 1;
 
 function isNode(): boolean {
@@ -125,7 +128,7 @@ export class WebSocketTransport implements StreamTransport {
   }
 
   private create(Ctor: WebSocketConstructor, url: string): WebSocketLike {
-    if (!isNode() || !url.startsWith('wss:') || !Ctor.prototype || !('terminate' in Ctor.prototype)) return new Ctor(url);
+    if (!NODE_TLS_ENABLED || !isNode() || !url.startsWith('wss:') || !Ctor.prototype || !('terminate' in Ctor.prototype)) return new Ctor(url);
     const Ws = Ctor as NodeWebSocketConstructor;
     // Own the cache per transport. The global HTTPS agent would otherwise keep its own tickets.
     if (!this.tlsSessionReuse) return new Ws(url, { agent: false });
