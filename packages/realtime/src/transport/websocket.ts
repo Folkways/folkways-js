@@ -1,7 +1,4 @@
 import { type StreamCloseEvent, type StreamConnection, type StreamTransport, TransportError } from './types';
-import type { Buffer } from 'node:buffer';
-import type { TLSSocket } from 'node:tls';
-import type { ClientRequest } from 'node:http';
 
 /**
  * An event handler declared with method syntax, so its parameter is checked
@@ -25,12 +22,21 @@ export interface WebSocketLike {
 
 export type WebSocketConstructor = new (url: string) => WebSocketLike;
 
+interface TlsSocketLike {
+  on(event: 'session', listener: (ticket: Uint8Array) => void): void;
+}
+
+interface ClientRequestLike {
+  once(event: 'socket', listener: (socket: TlsSocketLike) => void): void;
+  end(): void;
+}
+
 type NodeWebSocketConstructor = new (
   url: string,
   options?: {
     agent?: false;
-    session?: Buffer;
-    finishRequest?: (request: ClientRequest) => void;
+    session?: Uint8Array;
+    finishRequest?: (request: ClientRequestLike) => void;
   },
 ) => WebSocketLike;
 
@@ -110,7 +116,7 @@ class WsConnection implements StreamConnection {
 /** WebSocket transport: one Folkways packet per binary message. */
 export class WebSocketTransport implements StreamTransport {
   readonly kind = 'websocket' as const;
-  #tlsSessions = new Map<string, Buffer>();
+  #tlsSessions = new Map<string, Uint8Array>();
 
   constructor(private readonly impl?: WebSocketConstructor, private readonly tlsSessionReuse = true) {}
 
@@ -128,8 +134,8 @@ export class WebSocketTransport implements StreamTransport {
       agent: false as const,
       session: this.#tlsSessions.get(hostname),
       finishRequest: (request: ClientRequest) => {
-        request.once('socket', (socket: TLSSocket) => {
-          socket.on('session', (ticket: Buffer) => this.#tlsSessions.set(hostname, ticket));
+        request.once('socket', (socket: TlsSocketLike) => {
+          socket.on('session', (ticket: Uint8Array) => this.#tlsSessions.set(hostname, ticket));
         });
         request.end();
       },
