@@ -133,7 +133,7 @@ export class WebSocketTransport implements StreamTransport {
     const options = {
       agent: false as const,
       session: this.#tlsSessions.get(hostname),
-      finishRequest: (request: ClientRequest) => {
+      finishRequest: (request: ClientRequestLike) => {
         request.once('socket', (socket: TlsSocketLike) => {
           socket.on('session', (ticket: Uint8Array) => this.#tlsSessions.set(hostname, ticket));
         });
