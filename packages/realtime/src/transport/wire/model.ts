@@ -138,6 +138,8 @@ export interface WireCapability {
 
 export interface Hello {
   readonly token: string;
+  readonly resumeToken?: Uint8Array;
+  readonly resumeSession?: Uuid128;
   readonly client?: string;
   readonly protoMinor?: number;
   readonly maxFrameBytes?: number;
@@ -215,6 +217,7 @@ export interface Welcome {
   readonly server: string;
   readonly serverTimeMs: number;
   readonly sessionId: Uuid128;
+  readonly resumeToken?: Uint8Array;
   readonly resumed: boolean;
   readonly identity: string;
   readonly expiresAtMs: number;

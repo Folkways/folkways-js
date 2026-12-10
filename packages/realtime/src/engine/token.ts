@@ -178,6 +178,14 @@ export class TokenManager {
     return this.revoked.has(token);
   }
 
+  /** Permit one fresh provider result after a rejected handshake. Revoked credentials stay blocked. */
+  retryRejected(): void {
+    this.generation++;
+    this.blocked = undefined;
+    this.inflight = undefined;
+    this.invalidate();
+  }
+
   /** The current token, if one is cached. Never log it. */
   get current(): string | undefined {
     return this.token;

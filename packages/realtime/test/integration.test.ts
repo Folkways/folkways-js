@@ -1,5 +1,7 @@
 /** Integration tests against an externally provisioned test service. */
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 
 import {
   Code,
@@ -531,6 +533,51 @@ live('ephemeral signals', () => {
 });
 
 live('resume after a dropped connection', () => {
+  it.skipIf(!env.FOLKWAYS_TEST_RTE_BIN)('resumes on a second node when the first drains', async () => {
+    const firstUrl = required('FOLKWAYS_TEST_DRAIN_WS_URL');
+    const secondUrl = required('FOLKWAYS_TEST_WS_URL');
+    const first = spawn(required('FOLKWAYS_TEST_RTE_BIN'), ['--config', required('FOLKWAYS_TEST_DRAIN_CONFIG')], { stdio: 'ignore' });
+    await once(first, 'spawn');
+    const exited = once(first, 'exit');
+    const ws = new WebSocketTransport();
+    let route = firstUrl;
+    try {
+      const alice = await open('alice', { transports: ['websocket'], transportOverrides: {
+        stream: { kind: 'websocket', available: () => true, connect: (_, signal) => ws.connect(route, signal) },
+      } });
+      const firstId = alice.connection.sessionId;
+      expect(firstId).toBeTruthy();
+      expect(alice.connection.resumed).toBe(false);
+      const name = `chat/${uniq()}`;
+      const room = alice.topic<{ message: string }>(name);
+      const got: string[] = [];
+      const sub = room.subscribe(m => { got.push(m.data); });
+      await sub.ready;
+      await room.publish('message', 'on the first node');
+      await until(() => got.length === 1);
+
+      // The two fixture nodes have independent topic logs and share the issuer secret.
+      const bob = await open('bob', { transports: ['websocket'] });
+      await bob.topic(name).publish('message', 'on the second node');
+      const gap = new Promise(resolve => sub.once('gap', resolve));
+      const connected = new Promise(resolve => alice.connection.on('reconnected', resolve));
+      const closes: number[] = [];
+      alice.connection.on('change', ({ reason }) => { if (reason) closes.push(reason.code); });
+      route = secondUrl;
+      first.kill('SIGTERM');
+      await expect(connected).resolves.toMatchObject({ resumed: true });
+      expect(alice.connection.sessionId).not.toBe(firstId);
+      expect(closes).toContain(Code.Draining);
+      await expect(gap).resolves.toMatchObject({ reason: 'epoch-lost' });
+      await bob.topic(name).publish('message', 'live after failover');
+      await until(() => got.length === 3);
+      expect(got).toEqual(['on the first node', 'on the second node', 'live after failover']);
+    } finally {
+      if (first.exitCode === null && first.signalCode === null) first.kill('SIGTERM');
+      await exited;
+    }
+  }, 30_000);
+
   it('resubscribes from the last cursor without losing or duplicating events', async () => {
     const topic = `chat/${uniq()}`;
     const ws = new KillableWs();
@@ -554,6 +601,7 @@ live('resume after a dropped connection', () => {
     await bob.topic(topic).publish('message', 'while-away-2');
     offline.release();
     await alice.connection.whenConnected();
+    if (env.FOLKWAYS_TEST_RTE_BIN) expect(alice.connection.resumed).toBe(true);
     await bob.topic(topic).publish('message', 'after');
     await until(() => got.length === 4, 8_000, 'all events');
     expect(got.map((m) => m.data)).toEqual(['before', 'while-away-1', 'while-away-2', 'after']);

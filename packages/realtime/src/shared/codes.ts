@@ -136,6 +136,10 @@ export function codeName(code: number): string {
   return codeInfo(code).name;
 }
 
+export function isRejectedToken(code: number): boolean {
+  return code === Code.AuthInvalid || code === Code.AuthExpired || code === Code.AuthRevoked;
+}
+
 /**
  * A close with one of these codes ends the client instead of reconnecting:
  * retrying cannot succeed without a change on the caller's side.

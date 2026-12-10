@@ -71,6 +71,7 @@ function body(b: B, m: ServerMsg): [fb.ServerBody, number] {
     case 'extension':
       return [S.Extension, fb.Extension.createExtension(b, m.code, m.contentType, fb.Extension.createDataVector(b, m.data))];
     case 'welcome': {
+      const resume = m.resumeToken?.length ? fb.Welcome.createResumeTokenVector(b, m.resumeToken) : 0;
       const server = b.createString(m.server);
       const identity = b.createString(m.identity);
       const segmentId = m.segmentId ? b.createString(m.segmentId) : 0;
@@ -126,6 +127,7 @@ function body(b: B, m: ServerMsg): [fb.ServerBody, number] {
       fb.Welcome.addServerTimeMs(b, BigInt(m.serverTimeMs));
       fb.Welcome.addSessionId(b, fb.Uuid128.createUuid128(b, m.sessionId.hi, m.sessionId.lo));
       fb.Welcome.addResumed(b, m.resumed);
+      if (resume) fb.Welcome.addResumeToken(b, resume);
       fb.Welcome.addIdentity(b, identity);
       fb.Welcome.addExpiresAtMs(b, BigInt(m.expiresAtMs));
       fb.Welcome.addLimits(b, limits);
@@ -255,12 +257,15 @@ function msg(f: fb.ClientFrame): ClientMsg {
     }
     case C.Hello: {
       const h = f.body(new fb.Hello()) as fb.Hello;
+      const sid = h.resumeSession();
       const features: string[] = [];
       for (let i = 0; i < h.featuresLength(); i++) features.push(h.features(i));
       return {
         type: 'hello',
         hello: {
           token: h.token() ?? '',
+          resumeSession: sid ? { hi: sid.hi(), lo: sid.lo() } : undefined,
+          resumeToken: h.resumeTokenArray() ?? undefined,
           client: h.client() ?? undefined,
           protoMinor: h.protoMinor(),
           maxFrameBytes: h.maxFrameBytes(),

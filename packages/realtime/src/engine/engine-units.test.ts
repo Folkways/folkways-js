@@ -21,6 +21,21 @@ import { TokenManager, authUrlProvider, peekJwt, publishableKeyProvider } from '
 import { resolveOptions } from '../api/options';
 
 describe('Backoff', () => {
+  it('spreads 10,000 simultaneous disconnects across the entire first second', () => {
+    let seed = 358;
+    const random = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 2 ** 32;
+    };
+    const counts = Array<number>(10).fill(0);
+    for (let i = 0; i < 10_000; i++) {
+      const delay = new Backoff({ initialDelayMs: 1_000, maxDelayMs: 30_000 }, random).next();
+      counts[Math.floor(delay / 100)]!++;
+    }
+    expect(counts).toHaveLength(10);
+    for (const count of counts) expect(count).toBeGreaterThan(850);
+    for (const count of counts) expect(count).toBeLessThan(1150);
+  });
   it('grows exponentially with full jitter, capped, floored at retry_after', () => {
     const b = new Backoff({ initialDelayMs: 100, maxDelayMs: 1_000 }, () => 0.999);
     expect([b.next(), b.next(), b.next(), b.next(), b.next()]).toEqual([99, 199, 399, 799, 999]);

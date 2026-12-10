@@ -112,6 +112,8 @@ The live suite tests WebSocket and HTTP separately and in combination, and uses 
 Add tests next to the code you change. Engine behaviour is easiest to test with the fake transport in
 `test/support/fake-transport.ts`.
 
+The Node TLS tests use OpenSSL to generate a short-lived certificate on loopback. For the optional two-node drain test, set `FOLKWAYS_TEST_RTE_BIN` to the local node executable, `FOLKWAYS_TEST_DRAIN_CONFIG` to a disposable first node's config and `FOLKWAYS_TEST_DRAIN_WS_URL` to its WebSocket endpoint. Run the second local node at the regular integration endpoints. Give both nodes the same issuer secret and test segment, separate ports, and independent topic stores. The test starts the first process and sends it SIGTERM, verifies the resumed connection on the second, and checks gap recovery and live delivery. The single-node drop test checks ordered replay against retained history.
+
 ## Lint and type-check
 
 ```bash

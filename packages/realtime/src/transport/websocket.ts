@@ -1,4 +1,7 @@
 import { type StreamCloseEvent, type StreamConnection, type StreamTransport, TransportError } from './types';
+import type { TLSSocket } from 'node:tls';
+import type { ClientRequest } from 'node:http';
+import type NodeWebSocket from 'ws';
 
 /**
  * An event handler declared with method syntax, so its parameter is checked
@@ -23,6 +26,11 @@ export interface WebSocketLike {
 export type WebSocketConstructor = new (url: string) => WebSocketLike;
 
 const OPEN = 1;
+
+function isNode(): boolean {
+  return typeof window === 'undefined' &&
+    (globalThis as { process?: { release?: { name?: string } } }).process?.release?.name === 'node';
+}
 
 function toBytes(data: unknown): Uint8Array | undefined {
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
@@ -93,19 +101,35 @@ class WsConnection implements StreamConnection {
 /** WebSocket transport: one Folkways packet per binary message. */
 export class WebSocketTransport implements StreamTransport {
   readonly kind = 'websocket' as const;
+  #tlsSessions = new Map<string, Buffer>();
 
-  constructor(private readonly impl?: WebSocketConstructor) {}
-
-  private ctor(): WebSocketConstructor | undefined {
-    return this.impl ?? (globalThis as { WebSocket?: WebSocketConstructor }).WebSocket;
-  }
+  constructor(private readonly impl?: WebSocketConstructor, private readonly tlsSessionReuse = true) {}
 
   available(): boolean {
-    return typeof this.ctor() === 'function';
+    return !!this.impl || isNode() || typeof globalThis.WebSocket === 'function';
   }
 
-  connect(url: string, signal?: AbortSignal): Promise<StreamConnection> {
-    const Ctor = this.ctor();
+  private create(Ctor: WebSocketConstructor, url: string): WebSocketLike {
+    if (!isNode() || !url.startsWith('wss:') || !('terminate' in Ctor.prototype)) return new Ctor(url);
+    const Ws = Ctor as typeof NodeWebSocket;
+    // Own the cache per transport. The global HTTPS agent would otherwise keep its own tickets.
+    if (!this.tlsSessionReuse) return new Ws(url, { agent: false });
+    const { hostname } = new URL(url);
+    const options = {
+      agent: false as const,
+      session: this.#tlsSessions.get(hostname),
+      finishRequest: (request: ClientRequest) => {
+        request.once('socket', (socket: TLSSocket) => {
+          socket.on('session', (ticket: Buffer) => this.#tlsSessions.set(hostname, ticket));
+        });
+        request.end();
+      },
+    };
+    return new Ws(url, options);
+  }
+
+  async connect(url: string, signal?: AbortSignal): Promise<StreamConnection> {
+    const Ctor = this.impl ?? (isNode() ? (await import('ws')).default : globalThis.WebSocket);
     if (!Ctor) return Promise.reject(new TransportError('no WebSocket implementation in this runtime'));
     return new Promise<StreamConnection>((resolve, reject) => {
       if (signal?.aborted) {
@@ -114,7 +138,7 @@ export class WebSocketTransport implements StreamTransport {
       }
       let ws: WebSocketLike;
       try {
-        ws = new Ctor(url);
+        ws = this.create(Ctor, url);
       } catch (e) {
         reject(new TransportError(`cannot open ${url}`, false, e));
         return;

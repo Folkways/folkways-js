@@ -66,13 +66,21 @@ export interface RealtimeOptions {
   publishRetries?: number;
   /** Reconnect policy, or `false` to give up on the first disconnect. */
   reconnect?: Partial<{ initialDelayMs: number; maxDelayMs: number; maxAttempts: number }> | false;
+  /** Keep the latest WebSocket resume credential in memory. Default true. */
+  sessionResume?: boolean;
+  /** Reuse TLS sessions for the same hostname with the Node WebSocket transport. Default true. */
+  tlsSessionReuse?: boolean;
+  /** Send a liveness probe after this much inbound silence. Default 10 000 ms. */
+  pingIntervalMs?: number;
+  /** Unanswered probes before reconnecting. Default 2. */
+  maxMissedPongs?: number;
   /** WebSocket failures (before any session opened) before falling back to HTTP. Default 2. */
   fallbackAfterFailures?: number;
   /** After this long of failed reconnecting the state becomes `offline` and publishes stop waiting. Default 120 000. */
   offlineAfterMs?: number;
   /** While on HTTP after a fallback, try WebSocket again this often (ms); 0 never. Default 300 000. */
   webSocketRetryMs?: number;
-  /** Extra silence tolerated after a missed heartbeat. Default 10 000. */
+  /** Time to wait for each client probe. Default 5 000 ms. */
   pongTimeoutMs?: number;
   /** How often processed cursors are hinted to the node; 0 disables. Default 5 000. */
   cursorAckIntervalMs?: number;
@@ -200,7 +208,7 @@ export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
     rc === false
       ? (false as const)
       : {
-          initialDelayMs: positive(rc?.initialDelayMs, 500, 'reconnect.initialDelayMs'),
+          initialDelayMs: positive(rc?.initialDelayMs, 1_000, 'reconnect.initialDelayMs'),
           maxDelayMs: positive(rc?.maxDelayMs, 30_000, 'reconnect.maxDelayMs'),
           maxAttempts: positive(rc?.maxAttempts, Number.POSITIVE_INFINITY, 'reconnect.maxAttempts'),
         };
@@ -220,7 +228,11 @@ export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
     fallbackAfterFailures: positive(o.fallbackAfterFailures, 2, 'fallbackAfterFailures'),
     offlineAfterMs: positive(o.offlineAfterMs, 120_000, 'offlineAfterMs'),
     webSocketRetryMs: positive(o.webSocketRetryMs, 300_000, 'webSocketRetryMs'),
-    pongTimeoutMs: positive(o.pongTimeoutMs, 10_000, 'pongTimeoutMs'),
+    sessionResume: o.sessionResume ?? true,
+    tlsSessionReuse: o.tlsSessionReuse ?? true,
+    pingIntervalMs: budget(o.pingIntervalMs, 10_000, 'pingIntervalMs'),
+    maxMissedPongs: budget(o.maxMissedPongs, 2, 'maxMissedPongs'),
+    pongTimeoutMs: positive(o.pongTimeoutMs, 5_000, 'pongTimeoutMs'),
     cursorAckIntervalMs: positive(o.cursorAckIntervalMs, 5_000, 'cursorAckIntervalMs'),
     signalTtlMs,
     offlineQueueMax: o.offlineQueue === false ? 0 : positive(o.offlineQueue?.maxSize, 1_000, 'offlineQueue.maxSize'),

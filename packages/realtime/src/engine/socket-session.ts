@@ -1,4 +1,4 @@
-import { Code } from '../shared/codes';
+import { Code, isRejectedToken } from '../shared/codes';
 import { RealtimeError, localError } from '../shared/errors';
 import { randomU64 } from '../shared/random';
 import {
@@ -19,7 +19,8 @@ import { Backoff, sleep } from './backoff';
 import { packetize } from './packets';
 import { type OutboundPublish, opError } from './publish-queue';
 import type { CloseInfo, Session, SessionHost, SessionInfo } from './session';
-import type { TopicEntry } from './subscriptions';
+import type { SessionResume } from './session-resume';
+import type { InboundLimits, TopicEntry } from './subscriptions';
 import { peekJwt } from './token';
 
 export interface SocketSessionOptions {
@@ -28,6 +29,12 @@ export interface SocketSessionOptions {
   device?: string;
   openTimeoutMs: number;
   pongTimeoutMs: number;
+  pingIntervalMs: number;
+  maxMissedPongs: number;
+  reconnect: boolean;
+  previousLimits?: Limits;
+  resume: SessionResume;
+  inbound: InboundLimits;
   cursorAckIntervalMs: number;
 }
 
@@ -59,13 +66,18 @@ export class SocketSession implements Session {
   private readonly endController = new AbortController();
   private nextCorr = 1n;
   private readonly pending = new Map<bigint, Pending>();
+  private readonly retrySubscriptions = new Map<TopicEntry, ReturnType<typeof setTimeout>>();
   private outq: QueuedFrame[] = [];
   private flushScheduled = false;
   private waiter?: { resolve: (msg: Extract<ServerMsg, { type: 'welcome' }>) => void; reject: (e: Error) => void };
   private serverClose?: { code: number; reason: string; retryAfterMs: number };
   private lastInbound = 0;
   private lastPing = { at: 0, nonce: 0n };
-  private heartbeat?: ReturnType<typeof setInterval>;
+  private unanswered = 0;
+  private helloCorr?: bigint;
+  private earlyFrames?: ServerFrame[];
+  private earlyBytes = 0;
+  private heartbeat?: ReturnType<typeof setTimeout>;
   private ackTimer?: ReturnType<typeof setInterval>;
   private refreshing = false;
   private activeToken?: string;
@@ -83,51 +95,91 @@ export class SocketSession implements Session {
   // ------------------------------------------------------------------ open
 
   async open(signal: AbortSignal): Promise<SessionInfo> {
-    const token = await this.host.tokens.get();
-    this.activeToken = token;
-    const conn = await this.transport.connect(this.opts.url, signal);
+    const { resume } = this.opts;
+    if (this.host.tokens.current) resume.retainFor(this.host.tokens.current);
+    const fresh = resume.current ? undefined : await this.host.tokens.get();
+    if (this.ended || signal.aborted) throw new TransportError('connect aborted', true);
+    const started = Date.now();
+    const dialTimer = setTimeout(() => this.abort(Code.Timeout, 'WebSocket open timed out', true), this.opts.openTimeoutMs);
+    let conn: StreamConnection;
+    try {
+      conn = await this.transport.connect(this.opts.url, this.endController.signal);
+    } finally { clearTimeout(dialTimer); }
+    if (this.ended || signal.aborted) {
+      conn.close();
+      throw new TransportError('connect aborted', true);
+    }
     this.conn = conn;
+    if (this.host.tokens.current) resume.retainFor(this.host.tokens.current);
+    const grant = resume.current;
+    const token = grant?.helloToken ?? (fresh && fresh === this.host.tokens.current ? fresh : await this.host.tokens.get());
+    if (this.ended || signal.aborted) throw new TransportError('connect aborted', true);
+    this.activeToken = token;
     conn.onPacket = (b) => this.onPacket(b);
     conn.onProtocolError = (m) => this.abort(Code.BadFrame, m, true);
     conn.onClose = (e) => this.onTransportClose(e);
     this.lastInbound = Date.now();
 
-    const welcome = new Promise<Extract<ServerMsg, { type: 'welcome' }>>((resolve, reject) => {
-      this.waiter = { resolve, reject };
-    });
     const t0 = Date.now();
+    const welcome = new Promise<Extract<ServerMsg, { type: 'welcome' }>>((resolve, reject) => {
+      this.waiter = {
+        resolve: (w) => {
+          const t1 = Date.now();
+          this.host.clockSample(w.serverTimeMs, (t0 + t1) / 2, t1 - t0);
+          resume.replace(token, w);
+          if (this.host.tokens.current) resume.retainFor(this.host.tokens.current);
+          resolve(w);
+        },
+        reject,
+      };
+    });
     const hello: ClientMsg = {
       type: 'hello',
-      hello: { token, client: this.opts.clientName, device: this.opts.device, protoMinor: PROTO_MINOR },
+      hello: {
+        token, client: this.opts.clientName, device: this.opts.device, protoMinor: PROTO_MINOR,
+        resumeSession: grant?.sessionId, resumeToken: grant?.resumeToken,
+      },
     };
-    this.writeNow([{ corr: this.corr(), msg: hello }]);
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     const onAbort = () => this.abort(Code.ClientClosed, 'aborted', true);
     if (signal.aborted) onAbort();
     else signal.addEventListener('abort', onAbort, { once: true });
     try {
+      this.helloCorr = this.corr();
+      this.sendHello({ corr: this.helloCorr, msg: hello });
       const w = await Promise.race([
         welcome,
         new Promise<never>((_, reject) => {
           timer = setTimeout(
             () => reject(new TransportError(`no Welcome within ${this.opts.openTimeoutMs} ms`)),
-            this.opts.openTimeoutMs,
+            Math.max(0, this.opts.openTimeoutMs - (Date.now() - started)),
           );
         }),
       ]);
-      const t1 = Date.now();
+      if (this.ended) {
+        const closed = await this.closed;
+        throw new RealtimeError(closed.code, { message: closed.reason, retryAfterMs: closed.retryAfterMs, local: closed.local });
+      }
       this.limits = w.limits;
       this.opened = true;
-      this.host.clockSample(w.serverTimeMs, (t0 + t1) / 2, t1 - t0);
-      this.host.tokens.setExpiry(w.expiresAtMs);
+      if (this.host.tokens.current === token) this.host.tokens.setExpiry(w.expiresAtMs);
       this.startTimers();
-      this.syncSubscriptions();
+      // The Welcome describes the original Hello. Restore an already renewed token on the new socket.
+      const current = this.host.tokens.current;
+      if (current && current !== token) {
+        void this.reauth(current).catch(() => {
+          if (this.ended) return;
+          resume.clear();
+          this.abort(Code.Unavailable, 'could not restore renewed authentication', true);
+        });
+      }
       const claims = peekJwt(token);
       return {
         kind: 'websocket',
         identity: w.identity,
         sessionId: w.sessionId,
+        resumed: w.resumed,
         limits: w.limits,
         expiresAtMs: w.expiresAtMs,
         server: w.server,
@@ -149,6 +201,38 @@ export class SocketSession implements Session {
 
   // ------------------------------------------------------------- outbound
 
+  /** Only the first legal packet precedes Welcome. Remaining entries use the new node's negotiated limits. */
+  private sendHello(hello: ClientFrame): void {
+    const limits = this.opts.previousLimits ?? DEFAULT_LIMITS;
+    const frames = [hello];
+    const entries = new Map<bigint, TopicEntry>();
+    if (this.opts.reconnect) {
+      for (const entry of this.host.registry.entries()) {
+        if (frames.length >= limits.maxFramesPerPacket) break;
+        if (entry.wire !== 'idle' || !entry.loaded || !entry.listeners.size) continue;
+        const corr = this.corr();
+        frames.push({ corr, msg: { type: 'subscribe', subscribe: entry.subscribeBody() } });
+        entries.set(corr, entry);
+      }
+    }
+    const first = packetize(frames, limits).packets[0];
+    if (!first || first.frames[0] !== hello) throw localError(Code.FrameTooLarge, 'Hello exceeds the packet limit');
+    for (const f of first.frames) {
+      const entry = entries.get(f.corr);
+      if (entry) this.expectSubAck(f.corr, entry);
+    }
+    this.conn!.send(first.bytes);
+  }
+
+  private expectSubAck(corr: bigint, entry: TopicEntry): void {
+    entry.wire = 'subscribing';
+    const timer = setTimeout(
+      () => this.abort(Code.Timeout, `no reply to Subscribe ${entry.name} within ${this.host.requestTimeoutMs} ms`, true),
+      this.host.requestTimeoutMs,
+    );
+    this.pending.set(corr, { kind: 'subscribe', entry, timer });
+  }
+
   sendPublishes(items: OutboundPublish[]): void {
     for (const p of items) {
       if (this.ended) return;
@@ -167,7 +251,21 @@ export class SocketSession implements Session {
 
   syncSubscriptions(): void {
     if (!this.opened || this.ended) return;
+    // A single read may include Welcome, SubAck and replay. Publish the new connection before delivering replay.
+    const early = this.earlyFrames;
+    this.earlyFrames = undefined;
+    if (early) {
+      for (const frame of early) {
+        if (this.ended) return;
+        this.onFrame(frame);
+      }
+    }
     const { registry } = this.host;
+    for (const [entry, timer] of this.retrySubscriptions) {
+      if (!entry.removed && !entry.ending) continue;
+      clearTimeout(timer);
+      this.retrySubscriptions.delete(entry);
+    }
     for (const e of registry.drainUnsubscribes()) {
       const topic = e.topicId !== undefined && e.wire === 'active' ? { id: e.topicId } : { name: e.name };
       const corr = this.corr();
@@ -182,24 +280,21 @@ export class SocketSession implements Session {
         this.enqueue({ frame: { corr, msg: { type: 'unsubscribe', topic: e.topicId !== undefined ? { id: e.topicId } : { name: e.name } } } });
         e.wire = 'idle';
       }
-      if (e.wire !== 'idle') continue;
+      if (e.wire !== 'idle' || this.retrySubscriptions.has(e)) continue;
       if (!e.loaded) {
         void e.loading.then(() => this.syncSubscriptions());
         continue;
       }
-      e.wire = 'subscribing';
       const corr = this.corr();
-      const timer = setTimeout(
-        () => this.abort(Code.Timeout, `no reply to Subscribe ${e.name} within ${this.host.requestTimeoutMs} ms`, true),
-        this.host.requestTimeoutMs,
-      );
-      this.pending.set(corr, { kind: 'subscribe', entry: e, timer });
+      this.expectSubAck(corr, e);
       this.enqueue({ frame: { corr, msg: { type: 'subscribe', subscribe: e.subscribeBody() } } });
     }
   }
 
   close(code: number, reason: string): void {
     if (this.ended) return;
+    this.waiter?.reject(localError(code, reason));
+    this.waiter = undefined;
     if (this.conn && this.opened) {
       this.flush();
       this.writeNow([{ corr: 0n, msg: { type: 'close', code: code === Code.ClientClosed ? Code.Ok : code, reason } }]);
@@ -246,6 +341,7 @@ export class SocketSession implements Session {
   private onPacket(bytes: Uint8Array): void {
     if (this.ended) return;
     this.lastInbound = Date.now();
+    this.unanswered = 0;
     let frames: ServerFrame[];
     try {
       frames = decodeServerPacket(bytes);
@@ -255,22 +351,41 @@ export class SocketSession implements Session {
       this.abort(Code.BadFrame, err.message, true);
       return;
     }
+    let counted = false;
     for (const f of frames) {
       if (this.ended) return;
+      const authError = f.msg.type === 'opError' && isRejectedToken(f.msg.code);
+      if (this.earlyFrames && f.msg.type !== 'close' && !authError) {
+        if (!counted) this.earlyBytes += bytes.byteLength;
+        counted = true;
+        if (this.earlyBytes > this.opts.inbound.maxBytes || this.earlyFrames.length >= this.opts.inbound.maxCount) {
+          this.abort(Code.Backpressure, 'handshake reply exceeds the inbound budget', true);
+          return;
+        }
+        this.earlyFrames.push(f);
+        continue;
+      }
       this.onFrame(f);
     }
   }
 
   private onFrame({ corr, msg }: ServerFrame): void {
     const { registry, log } = this.host;
-    if (msg.type === 'opError' && msg.code === Code.AuthRevoked) {
+    if (msg.type === 'opError' && (isRejectedToken(msg.code) ||
+      (this.waiter && (corr === this.helloCorr || corr === 0n)))) {
       this.serverClose = { code: msg.code, reason: msg.message, retryAfterMs: msg.retryAfterMs };
       this.onServerClose();
       return;
     }
+    if (this.waiter && msg.type !== 'welcome' && msg.type !== 'close' && msg.type !== 'ping') {
+      this.abort(Code.BadFrame, 'expected Welcome before operation replies', true);
+      return;
+    }
     switch (msg.type) {
       case 'welcome':
-        this.waiter?.resolve(msg);
+        if (!this.waiter) return;
+        this.earlyFrames = [];
+        this.waiter.resolve(msg);
         this.waiter = undefined;
         return;
       case 'close':
@@ -359,14 +474,20 @@ export class SocketSession implements Session {
         if (msg.type !== 'opError') return;
         const err = opError(msg.code, msg.message, msg.retryAfterMs, msg.topicId);
         if (this.host.registry.onSubscribeError(p.entry, err)) {
-          const delay = err.retry === 'backoff' ? Math.max(err.retryAfterMs ?? 0, 1_000) : 0;
-          setTimeout(() => this.syncSubscriptions(), delay);
+          const floor = err.retryAfterMs ?? 0;
+          const delay = err.retry === 'backoff' || floor > 0
+            ? new Backoff({ initialDelayMs: 1_000, maxDelayMs: 30_000 }).next(Math.max(1_000, floor)) : 0;
+          this.retrySubscriptions.set(p.entry, setTimeout(() => {
+            this.retrySubscriptions.delete(p.entry);
+            this.syncSubscriptions();
+          }, delay));
         }
         return;
       }
       case 'reauth':
         if (msg.type === 'opOk') {
           this.activeToken = p.token;
+          this.opts.resume.retainFor(p.token);
           p.resolve();
         }
         else if (msg.type === 'opError') p.reject(opError(msg.code, msg.message, msg.retryAfterMs));
@@ -385,19 +506,26 @@ export class SocketSession implements Session {
 
   private startTimers(): void {
     const hb = Math.max(100, this.limits.heartbeatMs || DEFAULT_LIMITS.heartbeatMs);
-    const tick = Math.max(50, Math.min(hb / 2, 5_000));
+    const idle = Math.min(hb, this.opts.pingIntervalMs);
+    const reply = Math.max(1, this.opts.pongTimeoutMs);
     this.lastPing.at = Date.now();
-    this.heartbeat = setInterval(() => {
+    const probe = () => {
       const now = Date.now();
-      if (now - this.lastInbound > hb + this.opts.pongTimeoutMs) {
+      const due = this.unanswered ? this.lastPing.at + reply : Math.min(this.lastInbound + idle, this.lastPing.at + hb);
+      if (now < due) {
+        this.heartbeat = setTimeout(probe, due - now);
+        return;
+      }
+      if (this.unanswered >= this.opts.maxMissedPongs) {
         this.abort(Code.Timeout, `no traffic from the node for ${now - this.lastInbound} ms`, true);
         return;
       }
-      if (now - this.lastPing.at >= hb) {
-        this.lastPing = { at: now, nonce: randomU64() };
-        this.enqueue({ frame: { corr: 0n, msg: { type: 'ping', nonce: this.lastPing.nonce, tsMs: now } } });
-      }
-    }, tick);
+      this.unanswered++;
+      this.lastPing = { at: now, nonce: randomU64() };
+      this.enqueue({ frame: { corr: 0n, msg: { type: 'ping', nonce: this.lastPing.nonce, tsMs: now } } });
+      this.heartbeat = setTimeout(probe, reply);
+    };
+    this.heartbeat = setTimeout(probe, idle);
     if (this.opts.cursorAckIntervalMs > 0) {
       this.ackTimer = setInterval(() => {
         const acks = this.host.registry.takeCursorHints();
@@ -459,6 +587,7 @@ export class SocketSession implements Session {
 
   private onServerClose(): void {
     const c = this.serverClose!;
+    if (isRejectedToken(c.code)) this.opts.resume.clear();
     if (c.code === Code.AuthRevoked) {
       const error = new RealtimeError(c.code, { message: c.reason, retryAfterMs: c.retryAfterMs });
       this.host.tokens.blockRevocation(error, this.activeToken);
@@ -501,13 +630,16 @@ export class SocketSession implements Session {
     if (this.ended) return;
     this.ended = true;
     this.endController.abort();
-    clearInterval(this.heartbeat);
+    clearTimeout(this.heartbeat);
+    this.earlyFrames = undefined;
     clearInterval(this.ackTimer);
+    for (const timer of this.retrySubscriptions.values()) clearTimeout(timer);
+    this.retrySubscriptions.clear();
     for (const [, p] of this.pending) {
       if (p.kind === 'subscribe') clearTimeout(p.timer);
       if (p.kind === 'reauth') {
         clearTimeout(p.timer);
-        p.reject(info.code === Code.AuthRevoked
+        p.reject(isRejectedToken(info.code)
           ? new RealtimeError(info.code, { message: info.reason, retryAfterMs: info.retryAfterMs })
           : localError(Code.NotConnected, 'session ended'));
       }

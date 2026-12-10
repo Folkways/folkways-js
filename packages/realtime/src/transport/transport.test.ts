@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { encodeServerPacket } from '../../test/support/server-codec';
 import { type FetchLike, HttpTransport } from './http';
@@ -130,14 +130,17 @@ describe('WebSocketTransport', () => {
     await expect(q).rejects.toMatchObject({ aborted: true });
   });
 
-  it('is unavailable without a WebSocket implementation', () => {
+  it('supplies a Node constructor and uses the provided or native constructor in browsers', () => {
     const g = globalThis as { WebSocket?: unknown };
     const saved = g.WebSocket;
     g.WebSocket = undefined;
     try {
+      expect(new WebSocketTransport().available()).toBe(true);
+      vi.stubGlobal('window', {});
       expect(new WebSocketTransport().available()).toBe(false);
       expect(new WebSocketTransport(FakeWs).available()).toBe(true);
     } finally {
+      vi.unstubAllGlobals();
       g.WebSocket = saved;
     }
   });

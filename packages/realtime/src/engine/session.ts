@@ -9,6 +9,7 @@ export interface SessionInfo {
   readonly kind: TransportKind;
   readonly identity?: string;
   readonly sessionId?: Uuid128;
+  readonly resumed?: boolean;
   readonly limits: Limits;
   readonly expiresAtMs?: number;
   readonly server?: string;

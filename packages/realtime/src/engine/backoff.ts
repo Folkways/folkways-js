@@ -22,11 +22,13 @@ export class Backoff {
     return this.attempt;
   }
 
-  next(floorMs = 0): number {
-    const cap = Math.min(this.opts.maxDelayMs, this.opts.initialDelayMs * 2 ** Math.min(this.attempt, 30));
+  next(floorMs = 0, initialMs = this.opts.initialDelayMs): number {
+    const cap = Math.min(this.opts.maxDelayMs, initialMs * 2 ** Math.min(this.attempt, 30));
     this.attempt++;
-    if (floorMs > 0) return floorMs + Math.floor(this.random() * Math.min(cap, floorMs));
-    return Math.floor(this.random() * cap);
+    // A server floor can itself exceed our cap. Still spread those clients after that floor.
+    const room = floorMs < this.opts.maxDelayMs ? this.opts.maxDelayMs - floorMs : cap;
+    const jitter = floorMs > 0 ? Math.min(cap, room, floorMs) : cap;
+    return floorMs + Math.floor(this.random() * jitter);
   }
 
   reset(): void {
@@ -79,6 +81,9 @@ export class PollPacer {
 
 /** Resolves after `ms`, or early when `signal` aborts. Never rejects. */
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms > 2_147_483_647 && !signal?.aborted) {
+    return sleep(2_147_483_647, signal).then(() => sleep(ms - 2_147_483_647, signal));
+  }
   return new Promise((resolve) => {
     if (signal?.aborted || ms <= 0) {
       resolve();

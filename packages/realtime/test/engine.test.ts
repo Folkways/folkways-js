@@ -30,6 +30,246 @@ afterEach(async () => {
   await Promise.all(clients.splice(0).map((c) => c.close()));
 });
 
+describe('WebSocket session resume', () => {
+  const ticket = Uint8Array.of(19, 211, 47, 108);
+  const sessionId = { hi: 13n, lo: 57n };
+  const ack = (topicId: bigint) => ({
+    type: 'subAck', topicId, delivery: DeliveryClass.Durable, deliveries: [], catchingUp: false, snapshotFollows: false,
+  } as const);
+  const deliver = (topicId: bigint, ...seqs: bigint[]): ServerFrame => ({
+    corr: 0n, msg: { type: 'deliver', topicId, delivery: DeliveryClass.Durable, replayed: true,
+      events: seqs.map(seq => event(topicId, EPOCH, seq, String(seq))) },
+  });
+
+  it('batches named subscriptions and cursors, remaps ids, rotates credentials and accepts full authentication', async () => {
+    const fake = new FakeStreamTransport();
+    const log = vi.fn();
+    const store = memoryStore();
+    const writes = vi.spyOn(store, 'set');
+    const c = client(fake, { store, logger: { debug: log, info: log, warn: log, error: log } });
+    const reconnected = vi.fn();
+    const errors = vi.fn();
+    c.connection.on('reconnected', reconnected);
+    c.connection.on('error', errors);
+    const a = await fake.nextConn();
+    await a.welcome({ resumeToken: ticket, sessionId });
+    await c.connect();
+    const seen: string[] = [];
+    const ids: (string | null)[] = [];
+    const room = c.topic<{ '': string }>('chat/one').subscribe(m => { seen.push(m.data); ids.push(c.connection.sessionId); });
+    const other = c.topic('chat/two').subscribe();
+    a.reply((await a.next('subscribe')).corr, ack(1n));
+    a.reply((await a.next('subscribe')).corr, ack(2n));
+    await Promise.all([room.ready, other.ready]);
+    a.push(deliver(1n, 1n));
+    await until(() => seen.length === 1);
+    a.serverClose(Code.Draining, 'draining', 1);
+    const b = await fake.nextConn();
+    const hello = await b.next('hello');
+    expect(hello.msg.hello).toMatchObject({ resumeToken: ticket, resumeSession: sessionId });
+    const s1 = await b.next('subscribe'), s2 = await b.next('subscribe');
+    expect(b.packets).toBe(1);
+    expect(s1.msg.subscribe).toMatchObject({ topic: { name: 'chat/one' }, start: StartAt.After, cursor: { epoch: EPOCH, seq: 1n } });
+    expect(s2.msg.subscribe.topic).toEqual({ name: 'chat/two' });
+    const nextId = { hi: 41n, lo: 17n }, nextTicket = Uint8Array.of(47);
+    b.push(
+      { corr: hello.corr, msg: { type: 'welcome', protoMinor: 0, server: 'b', serverTimeMs: Date.now(),
+        sessionId: nextId, resumed: true, resumeToken: nextTicket, expiresAtMs: Date.now() + 600_000,
+        identity: 'alice', anonymous: false, limits: DEFAULT_LIMITS, features: [], capabilities: [], segmentId: '', environment: '' } },
+      { corr: s1.corr, msg: ack(2n) }, { corr: s2.corr, msg: ack(1n) }, deliver(2n, 1n, 2n, 3n),
+    );
+    await until(() => seen.length === 3);
+    expect(seen).toEqual(['1', '2', '3']);
+    expect(ids.slice(1)).toEqual([c.session!.id, c.session!.id]);
+    expect(reconnected.mock.calls).toEqual([[{ resumed: true, sessionId: c.session!.id }]]);
+    expect(c.connection.getSnapshot()).toMatchObject({ resumed: true, sessionId: c.session!.id });
+    b.drop();
+    const d = await fake.nextConn();
+    const dHello = await d.welcome({ resumed: false });
+    expect(dHello.msg).toMatchObject({ hello: { resumeToken: nextTicket, resumeSession: nextId } });
+    await until(() => reconnected.mock.calls.length === 2);
+    expect(c.connection.resumed).toBe(false);
+    expect(errors).not.toHaveBeenCalled();
+    d.drop();
+    const e = await fake.nextConn();
+    expect((await e.next('hello')).msg.hello.resumeToken).toBeUndefined();
+    expect(e.sent('subscribe')).toHaveLength(2);
+    // The raw vector, its string rendering and the bearer token must stay out of diagnostics and storage.
+    const surfaces = JSON.stringify([log.mock.calls, writes.mock.calls, c.diagnostics(), reconnected.mock.calls],
+      (_, v) => typeof v === 'bigint' ? String(v) : v);
+    expect(surfaces).not.toContain(hello.msg.hello.token);
+    expect(surfaces).not.toContain('resumeToken');
+    expect(surfaces).not.toContain(ticket.toString());
+  });
+
+  it('retains the Hello token across Reauth and uses the renewed token at the expiry margin', async () => {
+    const now = Date.now();
+    let time = now;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => time);
+    try {
+      const original = mintToken('alice'), renewed = mintToken('alice', { ttlSecs: 900 });
+      const fake = new FakeStreamTransport(), c = client(fake, { token: original });
+      const a = await fake.nextConn();
+      await a.welcome({ sessionId, resumeToken: ticket, expiresAtMs: now + 120_000 });
+      await c.connect();
+      const updated = c.updateToken(renewed);
+      a.reply((await a.next('reauth')).corr, { type: 'opOk' });
+      await updated;
+      a.drop();
+      const b = await fake.nextConn();
+      expect((await b.welcome({ resumeToken: ticket, resumed: true, expiresAtMs: now + 120_000 })).msg)
+        .toMatchObject({ hello: { token: original, resumeToken: ticket } });
+      const reapplied = await b.next('reauth');
+      expect(reapplied.msg.token).toBe(renewed);
+      b.reply(reapplied.corr, { type: 'opOk' });
+      await c.connection.whenConnected();
+      expect(c.session?.expiresAt).toBe(Math.floor(now / 1000) * 1_000 + 900_000);
+      time += 91_000;
+      b.drop();
+      const d = await fake.nextConn();
+      expect((await d.next('hello')).msg.hello).toMatchObject({ token: renewed, resumeToken: undefined, resumeSession: undefined });
+    } finally { clock.mockRestore(); }
+  });
+
+  it.each([Code.AuthRevoked, Code.AuthInvalid, Code.AuthExpired])('refreshes once after rejected reconnect (%s)', async code => {
+    const old = mintToken('alice'), fresh = mintToken('alice', { ttlSecs: 800 });
+    const provider = vi.fn(({ reason }: { reason: string }) => reason === 'initial' ? old : fresh);
+    const fake = new FakeStreamTransport(), c = client(fake, { token: provider });
+    const a = await fake.nextConn();
+    await a.welcome({ sessionId, resumeToken: ticket });
+    await c.connect();
+    a.drop();
+    const b = await fake.nextConn();
+    const hello = await b.next('hello');
+    expect(hello.msg.hello.resumeToken).toEqual(ticket);
+    b.reply(hello.corr, { type: 'opError', code, retryAfterMs: 5, message: 'rejected', topicId: 0n });
+    const d = await fake.nextConn();
+    expect((await d.next('hello')).msg.hello).toMatchObject({ token: fresh, resumeToken: undefined });
+    d.serverClose(code);
+    await until(() => c.connection.state === 'failed');
+    expect(provider.mock.calls.map(([ctx]) => ctx.reason)).toEqual(['initial', 'rejected']);
+    expect(fake.conns).toHaveLength(3);
+  });
+
+  it('never resends a revoked token even if the provider returns it again', async () => {
+    const original = mintToken('alice'), provider = vi.fn(() => original);
+    const fake = new FakeStreamTransport(), c = client(fake, { token: provider });
+    const a = await fake.nextConn();
+    await a.welcome({ sessionId, resumeToken: ticket });
+    await c.connect();
+    a.drop();
+    const b = await fake.nextConn();
+    await b.next('hello');
+    b.serverClose(Code.AuthRevoked);
+    await until(() => c.connection.state === 'failed');
+    expect(provider).toHaveBeenCalledTimes(2);
+    expect(fake.conns).toHaveLength(2);
+  });
+
+  it('uses a full Hello after a renewal narrowed the original rights', async () => {
+    const fake = new FakeStreamTransport(), c = client(fake);
+    const a = await fake.nextConn();
+    await a.welcome({ sessionId, resumeToken: ticket });
+    await c.connect();
+    const narrow = mintToken('alice', { cap: [{ topic: 'chat/one', ops: ['subscribe'] }] });
+    const updated = c.updateToken(narrow);
+    a.reply((await a.next('reauth')).corr, { type: 'opOk' });
+    await updated;
+    a.drop();
+    const b = await fake.nextConn();
+    expect((await b.next('hello')).msg.hello).toMatchObject({ token: narrow, resumeToken: undefined });
+  });
+
+  it('honours a subscription retry hint despite unrelated registry changes', async () => {
+    vi.useFakeTimers();
+    const rng = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      const fake = new FakeStreamTransport(), c = client(fake);
+      const a = await fake.nextConn();
+      await a.welcome();
+      await c.connect();
+      const first = c.topic('chat/one').subscribe();
+      const rejected = await a.next('subscribe');
+      a.reply(rejected.corr, { type: 'opError', code: Code.RateLimited, retryAfterMs: 2_000, message: 'slow down', topicId: 0n });
+      const other = c.topic('chat/two').subscribe();
+      a.reply((await a.next('subscribe')).corr, ack(2n));
+      await other.ready;
+      await vi.advanceTimersByTimeAsync(2_499);
+      expect(a.sent('subscribe')).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      const retry = await a.next('subscribe');
+      expect(retry.msg.subscribe.topic).toEqual({ name: 'chat/one' });
+      a.reply(retry.corr, ack(1n));
+      await first.ready;
+    } finally { rng.mockRestore(); vi.useRealTimers(); }
+  });
+
+  it('sends two unanswered probes and starts failover at 20 seconds of silence', async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = new FakeStreamTransport(), c = client(fake);
+      const a = await fake.nextConn();
+      await a.welcome();
+      await c.connect();
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(a.sent('ping')).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(a.sent('ping')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(a.sent('ping')).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(a.closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(a.closed).toBe(true);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps the backoff across short-lived connections and resets it after 60 seconds', async () => {
+    vi.useFakeTimers();
+    const rng = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      const fake = new FakeStreamTransport(), c = client(fake, { reconnect: { initialDelayMs: 100, maxDelayMs: 1000 }, pingIntervalMs: 120_000 });
+      const open = async () => {
+        const conn = await fake.nextConn();
+        await conn.welcome({ limits: { heartbeatMs: 120_000 } });
+        await c.connection.whenConnected();
+        return conn;
+      };
+      (await open()).drop();
+      await vi.advanceTimersByTimeAsync(49);
+      expect(fake.conns).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      (await open()).drop();
+      await vi.advanceTimersByTimeAsync(99);
+      expect(fake.conns).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      const stable = await open();
+      await vi.advanceTimersByTimeAsync(60_000);
+      stable.drop();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(fake.conns).toHaveLength(4);
+    } finally { rng.mockRestore(); vi.useRealTimers(); }
+  });
+
+  it('resubscribes without a ticket when resume is disabled and respects packet limits', async () => {
+    const fake = new FakeStreamTransport(), c = client(fake, { sessionResume: false });
+    const a = await fake.nextConn();
+    await a.welcome({ sessionId, resumeToken: ticket, limits: { maxFramesPerPacket: 2 } });
+    await c.connect();
+    const subs = [c.topic('chat/1').subscribe(), c.topic('chat/2').subscribe()];
+    for (const id of [1n, 2n]) a.reply((await a.next('subscribe')).corr, ack(id));
+    await Promise.all(subs.map(s => s.ready));
+    a.drop();
+    const b = await fake.nextConn();
+    await b.next('subscribe');
+    expect(b.received.map(f => f.msg.type)).toEqual(['hello', 'subscribe']);
+    expect(b.packets).toBe(1);
+    expect((await b.welcome()).msg).toMatchObject({ hello: { resumeToken: undefined } });
+    await b.next('subscribe');
+    expect(b.sent('subscribe')).toHaveLength(2);
+  });
+});
+
 describe('connection', () => {
   it('sends Hello first, with the token and client name, and connects on Welcome', async () => {
     const fake = new FakeStreamTransport();
