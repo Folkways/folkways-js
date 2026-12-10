@@ -494,42 +494,53 @@ describe('PublishQueue', () => {
 
     it('retries RateLimited after retry_after_ms without using up retries, until the deadline', async () => {
       vi.useFakeTimers();
-      const { q, sent } = queue({ timeoutMs: 10_000 });
-      const p = q.submit('t/x', body, true);
-      await vi.advanceTimersByTimeAsync(0);
-      for (let i = 0; i < 5; i++) {
-        q.failed(sent[i]![0]!, new RealtimeError(Code.RateLimited, { retryAfterMs: 300 }));
-        await vi.advanceTimersByTimeAsync(299);
-        expect(sent).toHaveLength(i + 1); // never before retry_after_ms
-        await vi.advanceTimersByTimeAsync(301); // floor + at most min(cap, floor) of jitter
-        expect(sent).toHaveLength(i + 2);
+      const rng = vi.spyOn(Math, 'random').mockReturnValue(0.999);
+      try {
+        const { q, sent } = queue({ timeoutMs: 10_000 });
+        const p = q.submit('t/x', body, true);
+        await vi.advanceTimersByTimeAsync(0);
+        for (let i = 0; i < 5; i++) {
+          q.failed(sent[i]![0]!, new RealtimeError(Code.RateLimited, { retryAfterMs: 300 }));
+          await vi.advanceTimersByTimeAsync(299);
+          expect(sent).toHaveLength(i + 1); // never before retry_after_ms
+          const cap = Math.min(5_000, 250 * 2 ** i);
+          await vi.advanceTimersByTimeAsync(cap + 1); // floor + growing jitter, bounded by maxDelayMs
+          expect(sent).toHaveLength(i + 2);
+        }
+        // Same publish (and so the same idempotency key) every time; 5 retries > retries: 2.
+        expect(new Set(sent.flat())).toEqual(new Set([sent[0]![0]]));
+        q.acked(sent[5]![0]!, ack);
+        await expect(p).resolves.toEqual(ack);
+      } finally {
+        rng.mockRestore();
       }
-      // Same publish (and so the same idempotency key) every time; 5 retries > retries: 2.
-      expect(new Set(sent.flat())).toEqual(new Set([sent[0]![0]]));
-      q.acked(sent[5]![0]!, ack);
-      await expect(p).resolves.toEqual(ack);
     });
 
     it('still bounds other backoff codes by retries, and RateLimited by the deadline', async () => {
       vi.useFakeTimers();
-      const { q, sent } = queue({ timeoutMs: 2_000 });
-      const p = q.submit('t/x', body, true);
-      const pe = expect(p).rejects.toMatchObject({ code: Code.QuotaExceeded, topic: 't/x' });
-      await vi.advanceTimersByTimeAsync(0);
-      for (let i = 0; i < 3; i++) {
-        q.failed(sent[i]![0]!, new RealtimeError(Code.QuotaExceeded, { retryAfterMs: 10 }));
-        await vi.advanceTimersByTimeAsync(100);
-      }
-      await pe;
-      expect(sent).toHaveLength(3); // the first send and retries: 2
+      const rng = vi.spyOn(Math, 'random').mockReturnValue(0.999);
+      try {
+        const { q, sent } = queue({ timeoutMs: 2_000 });
+        const p = q.submit('t/x', body, true);
+        const pe = expect(p).rejects.toMatchObject({ code: Code.QuotaExceeded, topic: 't/x' });
+        await vi.advanceTimersByTimeAsync(0);
+        for (let i = 0; i < 3; i++) {
+          q.failed(sent[i]![0]!, new RealtimeError(Code.QuotaExceeded, { retryAfterMs: 10 }));
+          if (i < 2) await vi.advanceTimersByTimeAsync(10 + Math.min(5_000, 250 * 2 ** i));
+        }
+        await pe;
+        expect(sent).toHaveLength(3); // the first send and retries: 2
 
-      const r = q.submit('t/x', body, true);
-      const re = expect(r).rejects.toMatchObject({ code: Code.Timeout, local: true });
-      await vi.advanceTimersByTimeAsync(0);
-      q.failed(sent[3]![0]!, new RealtimeError(Code.RateLimited, { retryAfterMs: 5_000 }));
-      await vi.advanceTimersByTimeAsync(2_000);
-      await re;
-      expect(sent).toHaveLength(4);
+        const r = q.submit('t/x', body, true);
+        const re = expect(r).rejects.toMatchObject({ code: Code.Timeout, local: true });
+        await vi.advanceTimersByTimeAsync(0);
+        q.failed(sent[3]![0]!, new RealtimeError(Code.RateLimited, { retryAfterMs: 5_000 }));
+        await vi.advanceTimersByTimeAsync(2_000);
+        await re;
+        expect(sent).toHaveLength(4);
+      } finally {
+        rng.mockRestore();
+      }
     });
 
     it('sends in one batch per interval while throttled, and at once again on Resume', async () => {
