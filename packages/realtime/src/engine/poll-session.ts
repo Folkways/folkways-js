@@ -462,7 +462,8 @@ export class PollSession implements Session {
     // Topics with several types: kv and signal changes resume from the state version.
     const stateAfter = forceSnapshot ? undefined : e.stateLatest;
     const base = { topic, onGap, snapshot: true, types, stateAfter };
-    if (e.received) return { ...base, start: StartAt.After, cursor: e.received };
+    const at = e.pollCursor;
+    if (at) return { ...base, start: StartAt.After, cursor: at };
     if (e.latest) return { ...base, start: StartAt.After, cursor: e.latest };
     // An empty Durable topic, or a room with no stream events yet: everything it will hold is new to us.
     if (forceSnapshot || !e.isState || stateAfter) return { ...base, start: StartAt.Oldest };
@@ -471,7 +472,7 @@ export class PollSession implements Session {
   }
 
   private afterRead(e: TopicEntry): void {
-    e.poll.emptyState = e.isState && !e.received && !e.latest && !e.stateLatest;
+    e.poll.emptyState = e.isState && !e.pollCursor && !e.latest && !e.stateLatest;
   }
 
   // ---------------------------------------------------------------- http

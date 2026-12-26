@@ -153,6 +153,12 @@ export class TopicEntry {
   queuedBytes = 0;
   /** Last event accepted from the wire (dedup and resume position). */
   received?: Cursor;
+  /**
+   * The node reported that the epoch of `received` is gone and that the new
+   * one holds no event yet. The next long poll then starts from the new
+   * epoch: asking after `received` again would only repeat the gap.
+   */
+  epochGone = false;
   /** Last event every listener finished handling. */
   processed?: Cursor;
   /** Last cursor sent in a `CursorAck` hint. */
@@ -277,6 +283,11 @@ export class TopicEntry {
     const out: { event: WireEvent; delivery: DeliveryClass }[] = [];
     for (const byKey of this.kv.values()) for (const { event, delivery } of byKey.values()) out.push({ event, delivery });
     return out;
+  }
+
+  /** Where the next long poll of an established topic continues: `received`, unless its epoch is gone. */
+  get pollCursor(): Cursor | undefined {
+    return this.epochGone ? undefined : this.received;
   }
 
   /** Where to resume: the last received event, else the stored cursor. */
@@ -513,6 +524,7 @@ export class SubscriptionRegistry {
       this.drainTerminal(entry, async (l) => { await l.onGap(info); await l.onFailed(err); });
       return false;
     }
+    entry.epochGone = gap.reason === GapReason.EpochLost && !gap.latest;
     this.each(entry, (l) => l.onGap(info));
     return true;
   }
@@ -536,6 +548,7 @@ export class SubscriptionRegistry {
       if (numbered) {
         if (!isAfter(c, entry.received)) continue; // already seen
         entry.received = c;
+        entry.epochGone = false;
       }
       fresh++;
       const retained = retainedEvent(event);
@@ -599,6 +612,7 @@ export class SubscriptionRegistry {
       entry.stored = undefined;
       if (!top) this.forgetCursor(entry);
     } else if (top) entry.received = top;
+    if (top) entry.epochGone = false;
     if (this.opts.cache?.enabled) this.opts.cache.setValues(entry.name, entry.kvList());
     const gen = entry.positionGen;
     // One snapshot notification, sized independently of ordinary event backlog.
@@ -650,6 +664,8 @@ export class SubscriptionRegistry {
       const wasActive = entry.wire === 'active';
       entry.wire = 'idle';
       entry.retype = false;
+      // Resubscribing asks after `received` again, so a gap missed meanwhile is reported.
+      entry.epochGone = false;
       // The committed maps are untouched by a partial snapshot.
       if (entry.snapshotBuf) entry.stateLatest = undefined;
       this.clearSnapshot(entry);
