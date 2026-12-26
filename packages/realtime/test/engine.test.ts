@@ -2984,6 +2984,69 @@ describe('long-poll pacing', () => {
     expect(d!).toBeGreaterThan(b!);
   }, 10_000);
 
+  it('reports a lost epoch once and then waits for its first event', async () => {
+    const id = idOf('chat/quiet');
+    const NEXT = EPOCH + 1n;
+    const old = { epoch: EPOCH, seq: 1n };
+    const asked: SubscribeBody[] = [];
+    let release!: () => void;
+    const published = new Promise<void>((r) => (release = r));
+    const http = new FakeRequestTransport(async (path, _token, frames, signal) => {
+      if (path === '/v1/publish') return pong(frames);
+      const f = frames[0] as unknown as PollFrame;
+      const { topics, waitMs } = f.msg.poll;
+      const topic = topics[0]!;
+      const ack = (latest?: { epoch: bigint; seq: bigint }): ServerFrame => ({
+        corr: f.corr,
+        msg: { type: 'subAck', topicId: id, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: STREAM, latest },
+      });
+      const deliver = (epoch: bigint, text: string): ServerFrame => ({
+        corr: f.corr,
+        msg: { type: 'deliver', topicId: id, delivery: DeliveryClass.Durable, replayed: false, events: [event(id, epoch, 1n, text)] },
+      });
+      const end: ServerFrame = { corr: f.corr, msg: { type: 'pollEnd', timedOut: false, more: false } };
+      // Before the restart: one event, seen by the client.
+      if (waitMs === 0) return { frames: [ack(old), deliver(EPOCH, 'before'), end] };
+      asked.push(topic);
+      if (asked.length > 20) throw new Error('the client polls in a loop');
+      if (topic.cursor?.epoch === EPOCH) {
+        const gap: ServerFrame = { corr: f.corr, msg: { type: 'gap', topicId: id, reason: GapReason.EpochLost, requested: topic.cursor, resumed: true } };
+        return { frames: [gap, ack(), end] };
+      }
+      // Held until something is published, as a node does.
+      if (!topic.cursor) {
+        await published;
+        return { frames: [ack({ epoch: NEXT, seq: 1n }), deliver(NEXT, 'after'), end] };
+      }
+      await new Promise<void>((r) => signal?.addEventListener('abort', () => r(), { once: true }));
+      return { frames: [ack({ epoch: NEXT, seq: 1n }), end] };
+    });
+    const c = new Realtime({ endpoints: { http: 'http://fake' }, transports: ['http'], token: mintToken('alice'), connectTimeoutMs: 0, transportOverrides: { request: http } });
+    clients.push(c);
+    await c.connect();
+    const gaps: string[] = [];
+    const got: unknown[] = [];
+    const sub = c.topic('chat/quiet').subscribe((m) => {
+      got.push(m.data);
+    }, { from: 'oldest' });
+    sub.on('gap', (g) => gaps.push(g.reason));
+    await sub.ready;
+    await until(() => asked.length >= 2, 5_000, 'a poll after the gap');
+    await new Promise((r) => setTimeout(r, 1_000));
+    expect(gaps).toEqual(['epoch-lost']);
+    expect(asked[0]).toMatchObject({ start: StartAt.After, cursor: old });
+    expect(asked[1]).toMatchObject({ start: StartAt.Oldest });
+    expect(asked[1]!.cursor).toBeUndefined();
+    expect(asked).toHaveLength(2);
+
+    release();
+    await until(() => got.length === 2, 5_000, 'the first event of the new epoch');
+    await until(() => asked.length >= 3, 5_000, 'the poll after it');
+    expect(got).toEqual(['before', 'after']);
+    expect(gaps).toEqual(['epoch-lost']);
+    expect(asked[2]).toMatchObject({ start: StartAt.After, cursor: { epoch: NEXT, seq: 1n } });
+  }, 15_000);
+
   it('polls again at once while each answer brings a new kv value', async () => {
     const KV = [DeliveryClass.LastValue];
     const { c, longPolls } = await polling(KV, (n) =>
