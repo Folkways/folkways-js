@@ -525,6 +525,9 @@ export class SubscriptionRegistry {
       return false;
     }
     entry.epochGone = gap.reason === GapReason.EpochLost && !gap.latest;
+    // The node skipped to live, so nothing up to `latest` will come. Asking
+    // after the old cursor again would repeat the gap and skip later events.
+    if (entry.spec.onGap === OnGap.FromLatest && gap.latest && isAfter(gap.latest, entry.received)) entry.received = gap.latest;
     this.each(entry, (l) => l.onGap(info));
     return true;
   }

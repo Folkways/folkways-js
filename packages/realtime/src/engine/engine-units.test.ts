@@ -845,6 +845,25 @@ describe('SubscriptionRegistry', () => {
     expect(e.processed).toEqual({ epoch: 1n, seq: 3n });
   });
 
+  it('resumes after what a from-latest gap skipped, so a drop right after it loses nothing', async () => {
+    const latest = { epoch: 2n, seq: 4n };
+    const gap = { topicId: 1n, reason: GapReason.EpochLost, latest, resumed: true };
+    const seen = { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, 1n, 'one')] };
+    for (const [onGap, cursor] of [[OnGap.FromLatest, latest], [OnGap.FromOldest, { epoch: 1n, seq: 1n }]] as const) {
+      const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+      const { l, calls } = listener();
+      const e = r.add('chat/skip', { ...spec, onGap }, l);
+      r.onDeliver(e, seen);
+      expect(r.onGap(e, gap)).toBe(true);
+      r.sessionLost();
+      // With from-oldest the events up to `latest` follow the gap: they are not skipped.
+      expect(e.subscribeBody()).toMatchObject({ start: StartAt.After, cursor });
+      r.onDeliver(e, { ...seen, events: [event(1n, 2n, 5n, 'five')] });
+      await e.chain;
+      expect(calls).toEqual(['event:1', 'gap', 'event:5']);
+    }
+  });
+
   it('drains accepted stream work before reporting a terminal gap', async () => {
     const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
     const { l, calls } = listener();
