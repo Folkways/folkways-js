@@ -864,6 +864,23 @@ describe('SubscriptionRegistry', () => {
     }
   });
 
+  it('saves what a from-latest gap skipped once the gap was handled, so a reload does not repeat it', async () => {
+    const latest = { epoch: 2n, seq: 4n };
+    for (const [onGap, saved] of [[OnGap.FromLatest, latest], [OnGap.FromOldest, { epoch: 1n, seq: 1n }]] as const) {
+      const store = memoryCursorStore();
+      const r = new SubscriptionRegistry({ cursorStore: store, logger: silentLogger, onChange: () => {} });
+      let duringGap: unknown;
+      const l = { ...listener().l, onGap: async () => { duringGap = await store.get('chat/skip'); } };
+      const e = r.add('chat/skip', { ...spec, onGap }, l);
+      await e.loading;
+      r.onDeliver(e, { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, 1n, 'one')] });
+      r.onGap(e, { topicId: 1n, reason: GapReason.EpochLost, latest, resumed: true });
+      await e.chain;
+      expect(duringGap).toEqual({ epoch: 1n, seq: 1n });
+      expect(await store.get('chat/skip')).toEqual(saved);
+    }
+  });
+
   it('drains accepted stream work before reporting a terminal gap', async () => {
     const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
     const { l, calls } = listener();

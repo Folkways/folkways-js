@@ -527,8 +527,14 @@ export class SubscriptionRegistry {
     entry.epochGone = gap.reason === GapReason.EpochLost && !gap.latest;
     // The node skipped to live, so nothing up to `latest` will come. Asking
     // after the old cursor again would repeat the gap and skip later events.
-    if (entry.spec.onGap === OnGap.FromLatest && gap.latest && isAfter(gap.latest, entry.received)) entry.received = gap.latest;
-    this.each(entry, (l) => l.onGap(info));
+    const skippedTo = entry.spec.onGap === OnGap.FromLatest && gap.latest && isAfter(gap.latest, entry.received) ? gap.latest : undefined;
+    if (skippedTo) entry.received = skippedTo;
+    const listeners = [...entry.listeners];
+    const gen = entry.positionGen;
+    this.run(entry, async () => {
+      await Promise.all(listeners.map((l) => l.onGap(info)));
+      if (skippedTo) await this.processed(entry, skippedTo, gen);
+    });
     return true;
   }
 
