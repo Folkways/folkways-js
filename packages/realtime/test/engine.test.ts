@@ -3188,6 +3188,70 @@ describe('long-poll pacing', () => {
     expect(asked[2]).toMatchObject({ start: StartAt.After, cursor: latest });
   }, 15_000);
 
+  it('reports events of an empty new epoch that expired before an app reload over HTTP', async () => {
+    const id = idOf('chat/reload');
+    const NEXT = EPOCH + 1n;
+    const old = { epoch: EPOCH, seq: 1n };
+    const oldest = { epoch: NEXT, seq: 7n };
+    const latest = { epoch: NEXT, seq: 8n };
+    const store = memoryStore();
+    /** What the node holds: the old epoch, a new one with no event yet, or one whose first six events expired. */
+    let node: 'old' | 'empty' | 'expired' = 'old';
+    /** A new instance of the app on the same store. */
+    const load = async () => {
+      const asked: SubscribeBody[] = [];
+      const http = new FakeRequestTransport(async (path, _token, frames, signal) => {
+        if (path === '/v1/publish') return pong(frames);
+        const f = frames[0] as unknown as PollFrame;
+        const { corr } = f;
+        const topic = f.msg.poll.topics[0]!;
+        asked.push(topic);
+        const range = node === 'old' ? { oldest: old, latest: old } : node === 'expired' ? { oldest, latest } : {};
+        const ack: ServerFrame = { corr, msg: { type: 'subAck', topicId: id, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: STREAM, ...range } };
+        const end: ServerFrame = { corr, msg: { type: 'pollEnd', timedOut: false, more: false } };
+        const deliver = (...events: WireEvent[]): ServerFrame => ({ corr, msg: { type: 'deliver', topicId: id, delivery: DeliveryClass.Durable, replayed: true, events } });
+        if (node === 'old' && !topic.cursor) return { frames: [ack, deliver(event(id, EPOCH, 1n, 'before')), end] };
+        if (node !== 'old' && topic.cursor?.epoch === EPOCH) {
+          const gap: ServerFrame = { corr, msg: { type: 'gap', topicId: id, reason: GapReason.EpochLost, requested: topic.cursor, ...range, resumed: true } };
+          // As a node does: nothing before the head for a client that asked to skip to live.
+          const events = node === 'expired' && topic.onGap === OnGap.FromOldest ? [deliver(event(id, NEXT, 7n, 'seven'), event(id, NEXT, 8n, 'eight'))] : [];
+          return { frames: [gap, ack, ...events, end] };
+        }
+        await new Promise<void>((r) => signal?.addEventListener('abort', () => r(), { once: true }));
+        return { frames: [ack, end] };
+      });
+      const c = new Realtime({ endpoints: { http: 'http://fake' }, transports: ['http'], token: mintToken('alice'), store, connectTimeoutMs: 0, transportOverrides: { request: http } });
+      clients.push(c);
+      await c.connect();
+      const log: unknown[] = [];
+      const sub = c.topic('chat/reload').subscribe((m) => {
+        log.push(m.data);
+      }, { from: 'oldest', onGap: 'from-latest' });
+      sub.on('gap', (g) => log.push([g.reason, g.requested, g.oldest]));
+      return { c, asked, log };
+    };
+    const saved = () => store.get(`fw/${DEV_SEGMENT}/alice/c/chat%2Freload`);
+
+    const first = await load();
+    await until(() => saved() === formatCursor(old), 5_000, 'the first cursor');
+    expect(first.log).toEqual(['before']);
+    await first.c.close();
+
+    node = 'empty';
+    const second = await load();
+    await until(() => saved() === `${formatCursor(old)} `, 5_000, 'the handled gap');
+    expect(second.log).toEqual([['epoch-lost', old, undefined]]);
+    await second.c.close();
+
+    // Eight events were published while the app was closed, and six of them expired.
+    node = 'expired';
+    const third = await load();
+    await until(() => third.log.length === 3, 5_000, 'the gap and the events left');
+    expect(third.asked[0]).toMatchObject({ start: StartAt.After, cursor: old, onGap: OnGap.FromOldest });
+    expect(third.log).toEqual([['epoch-lost', old, oldest], 'seven', 'eight']);
+    await until(() => saved() === formatCursor(latest), 5_000, 'the last cursor');
+  }, 15_000);
+
   it.each([GapReason.EpochLost, GapReason.Expired])('skips to live once after a gap with onGap from-latest (reason %i)', async (reason) => {
     const id = idOf('chat/live');
     const old = { epoch: EPOCH, seq: 1n };
