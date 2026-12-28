@@ -382,39 +382,30 @@ export class PollSession implements Session {
     let fresh = 0;
     let more = false;
     for (const { msg } of frames) {
+      const entry = 'topicId' in msg ? registry.byTopicId(msg.topicId ?? 0n) : undefined;
       switch (msg.type) {
-        case 'opError': {
-          const entry = msg.topicId ? registry.byTopicId(msg.topicId) : undefined;
+        case 'opError':
           // Without a topic id the error cannot be attributed: the unseen topics are probed again.
           if (entry) {
             seen.add(entry);
             registry.onSubscribeError(entry, opError(msg.code, msg.message, msg.retryAfterMs, msg.topicId));
           }
           break;
-        }
-        case 'gap': {
-          const entry = registry.byTopicId(msg.topicId);
+        case 'gap':
           if (entry) registry.onGap(entry, msg);
           break;
-        }
-        case 'subAck': {
-          const entry = registry.byTopicId(msg.topicId);
+        case 'subAck':
           if (entry) {
             seen.add(entry);
             registry.onSubAck(entry, msg, true);
           }
           break;
-        }
-        case 'deliver': {
-          const entry = registry.byTopicId(msg.topicId);
+        case 'deliver':
           if (entry) fresh += registry.onDeliver(entry, msg, false);
           break;
-        }
-        case 'snapshot': {
-          const entry = registry.byTopicId(msg.topicId);
+        case 'snapshot':
           if (entry) registry.onSnapshot(entry, msg);
           break;
-        }
         case 'pollEnd':
           more ||= msg.more;
           break;

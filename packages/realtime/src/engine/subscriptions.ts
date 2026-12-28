@@ -487,23 +487,24 @@ export class SubscriptionRegistry {
    */
   onSubAck(entry: TopicEntry, ack: SubAck, quiet = false): void {
     if (entry.removed || entry.ending) return;
-    this.bind(entry, ack.topicId);
-    entry.deliveryClass = ack.delivery;
-    entry.allowed = ack.deliveries;
-    entry.latest = ack.latest;
+    const { topicId, delivery: deliveryClass, deliveries, catchingUp, oldest, latest } = ack;
+    this.bind(entry, topicId);
+    entry.deliveryClass = deliveryClass;
+    entry.allowed = deliveries;
+    entry.latest = latest;
     entry.ackStateLatest = ack.stateLatest;
     if (ack.stateLatest) entry.noteState(ack.stateLatest);
+    if (entry.epochGone && oldest && oldest.seq > 1n) {
+      // The new epoch was empty at the last poll, so its first events expired
+      // since. The node can't tell: this poll asked for its oldest event.
+      entry.wireOnGap = OnGap.FromOldest;
+      this.onGap(entry, { ...ack, reason: GapReason.EpochLost, requested: entry.resumeCursor, resumed: true });
+      entry.received = { epoch: oldest.epoch, seq: oldest.seq - 1n };
+    }
     if (quiet && entry.wire === 'active') return;
     entry.wire = 'active';
     entry.everActive = true;
-    const info: ActiveInfo = {
-      topicId: ack.topicId,
-      deliveryClass: ack.delivery,
-      deliveries: ack.deliveries,
-      catchingUp: ack.catchingUp,
-      oldest: ack.oldest,
-      latest: ack.latest,
-    };
+    const info: ActiveInfo = { topicId, deliveryClass, deliveries, catchingUp, oldest, latest };
     this.opts.viewActive?.(entry.name);
     this.each(entry, (l) => l.onActive(info));
   }
