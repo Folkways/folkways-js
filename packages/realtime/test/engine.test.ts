@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { Code, Folkways, type Message, Realtime, RealtimeError, type RealtimeOptions, defineTopic, formatCursor, memoryStore } from '../src';
+import { Code, Folkways, type Message, Realtime, RealtimeError, type RealtimeOptions, defineTopic, formatCursor, memoryStore, parseCursor } from '../src';
 import { AckMode, ContentType, DEFAULT_LIMITS, DeliveryClass, FlowAction, GapReason, OnGap, StartAt, type ServerFrame, type SubscribeBody, type WireEvent } from '../src/transport/wire/model';
 import { TransportError } from '../src/transport/types';
 import { type FakeConn, FakeRequestTransport, FakeStreamTransport, until } from './support/fake-transport';
@@ -1225,8 +1225,10 @@ describe('subscribe', () => {
     await until(() => second.gaps.length === 1);
     await new Promise((r) => setTimeout(r, 10));
     await second.c.close();
-    // Older versions of the SDK read the cursor as before.
-    expect(saved()).toBe(formatCursor(old));
+    // One record, which older versions of the SDK read as the same cursor.
+    expect(saved()).toBe(`${formatCursor(old)} `);
+    expect(parseCursor(saved() as string)).toEqual(old);
+    expect(await store.keys(`fw/${DEV_SEGMENT}/alice/c/`)).toHaveLength(1);
 
     // An app that wants everything still asks after its cursor, and hears of the gap.
     const everything = await load('from-oldest');

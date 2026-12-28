@@ -20,7 +20,7 @@ import {
 } from '../transport';
 import type { MessageCache } from './cache';
 import { eventBytes } from './event-bytes';
-import { type CursorStore, epochGoneKey } from './cursor-store';
+import type { CursorStore } from './cursor-store';
 import { ExpiryScheduler } from './expiry-scheduler';
 
 function retainedEvent(event: WireEvent): WireEvent {
@@ -221,10 +221,10 @@ export class TopicEntry {
     this.loading = spec.resume
       ? this.cursorIO
           .then(() => this.removed ? undefined : store.get(name))
-          .then(async (c) => {
+          .then((c) => {
             this.stored = c ?? undefined;
             // Only a reader that skips to live needs it: any other gets the whole epoch after the repeated gap.
-            if (c && spec.onGap === OnGap.FromLatest) this.epochGone = sameCursor(await store.get(epochGoneKey(name)), c);
+            if (c?.epochGone && spec.onGap === OnGap.FromLatest) this.epochGone = true;
           })
           .catch((err) => log.warn('cursor store get failed', { topic: name, err }))
           .finally(() => {
@@ -933,10 +933,7 @@ export class SubscriptionRegistry {
     entry.processed = c;
     if (entry.isState && entry.allowed.length === 0) return; // a state topic on a node before mixed delivery support: snapshots resume it
     try {
-      await this.cursorWrite(entry, gen, async () => {
-        await this.opts.cursorStore.set(entry.name, c);
-        if (gone) await this.opts.cursorStore.set(epochGoneKey(entry.name), c);
-      });
+      await this.cursorWrite(entry, gen, () => this.opts.cursorStore.set(entry.name, gone ? { ...c, epochGone: gone } : c));
     } catch (err) {
       this.opts.logger.warn('cursor store set failed', { topic: entry.name, err });
     }
