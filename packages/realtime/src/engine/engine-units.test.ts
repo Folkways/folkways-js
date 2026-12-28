@@ -864,6 +864,30 @@ describe('SubscriptionRegistry', () => {
     }
   });
 
+  it('reads a new epoch from its start after a from-latest gap found it empty and the session was lost', () => {
+    const seen = { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false };
+    for (const [onGap, body] of [
+      [OnGap.FromLatest, { start: StartAt.Oldest }],
+      // Asks after the old cursor again: the repeated gap brings the whole epoch.
+      [OnGap.FromOldest, { start: StartAt.After, cursor: { epoch: 1n, seq: 1n } }],
+    ] as const) {
+      const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+      const e = r.add('chat/empty', { ...spec, onGap }, listener().l);
+      r.onDeliver(e, { ...seen, events: [event(1n, 1n, 1n, 'one')] });
+      r.onGap(e, { topicId: 1n, reason: GapReason.EpochLost, resumed: true });
+      for (let drop = 0; drop < 2; drop++) {
+        r.sessionLost();
+        const asked = e.subscribeBody();
+        expect(asked).toMatchObject(body);
+        if (onGap === OnGap.FromLatest) expect(asked.cursor).toBeUndefined();
+      }
+      // The first event of the new epoch is a position again.
+      r.onDeliver(e, { ...seen, events: [event(1n, 2n, 1n, 'first')] });
+      r.sessionLost();
+      expect(e.subscribeBody()).toMatchObject({ start: StartAt.After, cursor: { epoch: 2n, seq: 1n } });
+    }
+  });
+
   it('saves what a from-latest gap skipped once the gap was handled, so a reload does not repeat it', async () => {
     const latest = { epoch: 2n, seq: 4n };
     for (const [onGap, saved] of [[OnGap.FromLatest, latest], [OnGap.FromOldest, { epoch: 1n, seq: 1n }]] as const) {

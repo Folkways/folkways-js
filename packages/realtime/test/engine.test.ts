@@ -1153,6 +1153,45 @@ describe('subscribe', () => {
     expect(gaps).toEqual([{ topic: 'chat/lobby', reason: 'epoch-lost', requested: { epoch: 1n, seq: 3n }, oldest: { epoch: EPOCH, seq: 1n }, latest: { epoch: EPOCH, seq: 4n }, resumed: true }]);
   });
 
+  it('gets every event of a new epoch that was empty at its from-latest gap, over two drops', async () => {
+    const { fake, c, conn } = await connected();
+    const id = 7n;
+    const NEXT = EPOCH + 1n;
+    const ack = { type: 'subAck', topicId: id, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [DeliveryClass.Durable] } as const;
+    const deliver = (epoch: bigint, seq: bigint, text: string): ServerFrame => ({
+      corr: 0n,
+      msg: { type: 'deliver', topicId: id, delivery: DeliveryClass.Durable, replayed: true, events: [event(id, epoch, seq, text)] },
+    });
+    const got: unknown[] = [];
+    const sub = c.topic('chat/lobby').subscribe((m) => void got.push(m.data), { onGap: 'from-latest' });
+    const gaps: unknown[] = [];
+    sub.on('gap', (g) => gaps.push(g.latest));
+    const first = await conn.next('subscribe');
+    conn.push({ corr: first.corr, msg: ack }, deliver(EPOCH, 1n, 'before'));
+    await until(() => got.length === 1);
+
+    // The node crashed: a new epoch, empty so far.
+    conn.drop();
+    const again = await fake.nextConn();
+    await again.welcome();
+    const second = await again.next('subscribe');
+    expect(second.msg.subscribe).toMatchObject({ start: StartAt.After, cursor: { epoch: EPOCH, seq: 1n } });
+    again.push({ corr: second.corr, msg: { type: 'gap', topicId: id, reason: GapReason.EpochLost, requested: { epoch: EPOCH, seq: 1n }, resumed: true } }, { corr: 0n, msg: ack });
+    await until(() => gaps.length === 1);
+
+    // Two events are published before the client is back.
+    again.drop();
+    const last = await fake.nextConn();
+    await last.welcome();
+    const third = await last.next('subscribe');
+    expect(third.msg.subscribe).toMatchObject({ start: StartAt.Oldest, onGap: OnGap.FromLatest });
+    expect(third.msg.subscribe.cursor).toBeUndefined();
+    last.push({ corr: third.corr, msg: { ...ack, catchingUp: true } }, deliver(NEXT, 1n, 'one'), deliver(NEXT, 2n, 'two'));
+    await until(() => got.length === 3);
+    expect(got).toEqual(['before', 'one', 'two']);
+    expect(gaps).toEqual([undefined]);
+  });
+
   it("fails the subscription on a Gap with onGap: 'fail'", async () => {
     const { c, conn } = await connected();
     const sub = c.topic('chat/lobby').subscribe({ from: { after: '1:3' }, onGap: 'fail' });

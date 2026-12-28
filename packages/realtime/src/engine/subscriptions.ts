@@ -156,7 +156,9 @@ export class TopicEntry {
   /**
    * The node reported that the epoch of `received` is gone and that the new
    * one holds no event yet. The next long poll then starts from the new
-   * epoch: asking after `received` again would only repeat the gap.
+   * epoch: asking after `received` again would only repeat the gap. So does a
+   * new session with `onGap: FromLatest`, which would skip what the new epoch
+   * holds by then.
    */
   epochGone = false;
   /** Last event every listener finished handling. */
@@ -301,6 +303,7 @@ export class TopicEntry {
     const types = this.wantedTypes();
     this.wireTypes = types;
     this.retype = false;
+    if (this.epochGone) return { topic, start: StartAt.Oldest, onGap: this.spec.onGap, snapshot: this.spec.snapshot || this.isState, types };
     const at = this.resumeCursor;
     if (at) {
       return { topic, start: StartAt.After, cursor: at, onGap: this.spec.onGap, snapshot: this.spec.snapshot || this.isState, types };
@@ -652,6 +655,7 @@ export class SubscriptionRegistry {
       entry.positionGen++;
       entry.received = undefined;
       entry.stored = undefined;
+      entry.epochGone = false;
       void this.cursorWrite(entry, entry.positionGen, () => this.opts.cursorStore.delete?.(entry.name)).catch(() => {});
       entry.wire = 'idle';
       return true;
@@ -673,8 +677,9 @@ export class SubscriptionRegistry {
       const wasActive = entry.wire === 'active';
       entry.wire = 'idle';
       entry.retype = false;
-      // Resubscribing asks after `received` again, so a gap missed meanwhile is reported.
-      entry.epochGone = false;
+      // Resubscribing asks after `received` again, so a gap missed meanwhile is
+      // reported. After a gap that skips to live it would skip events instead.
+      if (entry.spec.onGap !== OnGap.FromLatest) entry.epochGone = false;
       // The committed maps are untouched by a partial snapshot.
       if (entry.snapshotBuf) entry.stateLatest = undefined;
       this.clearSnapshot(entry);
