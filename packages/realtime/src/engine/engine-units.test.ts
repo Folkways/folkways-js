@@ -896,7 +896,7 @@ describe('SubscriptionRegistry', () => {
     }
   });
 
-  it('asks for everything after a from-latest gap that found the new epoch empty, and reports it once', async () => {
+  it('asks for everything after a from-latest gap that found the new epoch empty, and reports it once while it stays empty', async () => {
     const seen = { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false };
     const at = { epoch: 1n, seq: 1n };
     const lost = { topicId: 1n, reason: GapReason.EpochLost, requested: at, resumed: true };
@@ -917,7 +917,7 @@ describe('SubscriptionRegistry', () => {
     r.onGap(e, { ...lost, requested: { epoch: 2n, seq: 2n }, oldest: { epoch: 3n, seq: 1n }, latest: { epoch: 3n, seq: 1n } });
     r.onDeliver(e, { ...seen, events: [event(1n, 3n, 1n, 'c1')] });
     await e.chain;
-    expect(calls.filter((c) => c !== 'resync')).toEqual(['event:1', 'gap', 'event:1', 'event:2', 'gap', 'event:1']);
+    expect(calls.filter((c) => c !== 'resync')).toEqual(['event:1', 'gap', 'gap', 'event:1', 'event:2', 'gap', 'event:1']);
     // From here on its own policy applies again.
     r.sessionLost();
     expect(e.subscribeBody()).toMatchObject({ start: StartAt.After, cursor: { epoch: 3n, seq: 1n }, onGap: OnGap.FromLatest });

@@ -1188,7 +1188,8 @@ describe('subscribe', () => {
     last.push({ corr: third.corr, msg: { type: 'gap', topicId: id, reason: GapReason.EpochLost, requested: { epoch: EPOCH, seq: 1n }, oldest: { epoch: NEXT, seq: 1n }, latest: { epoch: NEXT, seq: 2n }, resumed: true } }, { corr: 0n, msg: { ...ack, catchingUp: true } }, deliver(NEXT, 1n, 'one'), deliver(NEXT, 2n, 'two'));
     await until(() => got.length === 3);
     expect(got).toEqual(['before', 'one', 'two']);
-    expect(gaps).toEqual([undefined]);
+    // The gap comes again with the first events: the node can't say that this is the epoch found empty.
+    expect(gaps).toEqual([undefined, { epoch: NEXT, seq: 2n }]);
   });
 
   it('gets every event of a new epoch that was empty at its from-latest gap, after an app reload', async () => {
@@ -1240,7 +1241,7 @@ describe('subscribe', () => {
     expect(third.asked).toMatchObject({ start: StartAt.After, cursor: old, onGap: OnGap.FromOldest });
     third.push({ corr: 0n, msg: { type: 'gap', topicId: id, reason: GapReason.EpochLost, requested: old, oldest: { epoch: NEXT, seq: 1n }, latest: { epoch: NEXT, seq: 2n }, resumed: true } }, { corr: 0n, msg: ack }, deliver(NEXT, 1n, 'one'), deliver(NEXT, 2n, 'two'));
     await until(() => saved() === `${NEXT}:2`);
-    expect([third.got, third.gaps]).toEqual([['one', 'two'], []]);
+    expect([third.got, third.gaps]).toEqual([['one', 'two'], ['epoch-lost']]);
     await third.c.close();
 
     const last = await load();

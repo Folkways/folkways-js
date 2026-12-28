@@ -528,8 +528,10 @@ export class SubscriptionRegistry {
     const at = entry.resumeCursor;
     const lost = reason === GapReason.EpochLost;
     const gone = lost && !latest;
-    // The gap the listeners handled when the new epoch was empty, and all since then follows it.
-    const handled = entry.epochGone && lost && sameCursor(requested, at) && (gone || oldest?.seq === 1n);
+    // The gap the listeners handled. Once the current epoch has events, a gap
+    // is reported again: the node doesn't say which epoch was the empty one,
+    // so another may have come and gone since, and its events with it.
+    const handled = entry.epochGone && gone && sameCursor(requested, at);
     entry.epochGone = gone;
     if (handled) return true;
     // The node skipped to live, so nothing up to `latest` will come. Asking
