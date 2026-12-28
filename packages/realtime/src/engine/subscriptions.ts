@@ -20,7 +20,7 @@ import {
 } from '../transport';
 import type { MessageCache } from './cache';
 import { eventBytes } from './event-bytes';
-import type { CursorStore } from './cursor-store';
+import { type CursorStore, epochGoneKey } from './cursor-store';
 import { ExpiryScheduler } from './expiry-scheduler';
 
 function retainedEvent(event: WireEvent): WireEvent {
@@ -156,11 +156,13 @@ export class TopicEntry {
   /**
    * The node reported that the epoch of `received` is gone and that the new
    * one holds no event yet. The next long poll then starts from the new
-   * epoch: asking after `received` again would only repeat the gap. So does a
-   * new session with `onGap: FromLatest`, which would skip what the new epoch
-   * holds by then.
+   * epoch: asking after `received` again would only repeat the gap. A new
+   * session with `onGap: FromLatest` does ask again, but for everything
+   * after that gap: its own policy would skip what was published since.
    */
   epochGone = false;
+  /** The policy the node was last asked to follow for this topic. */
+  wireOnGap: OnGap = OnGap.FromOldest;
   /** Last event every listener finished handling. */
   processed?: Cursor;
   /** Last cursor sent in a `CursorAck` hint. */
@@ -219,8 +221,10 @@ export class TopicEntry {
     this.loading = spec.resume
       ? this.cursorIO
           .then(() => this.removed ? undefined : store.get(name))
-          .then((c) => {
+          .then(async (c) => {
             this.stored = c ?? undefined;
+            // Only a reader that skips to live needs it: any other gets the whole epoch after the repeated gap.
+            if (c && spec.onGap === OnGap.FromLatest) this.epochGone = sameCursor(await store.get(epochGoneKey(name)), c);
           })
           .catch((err) => log.warn('cursor store get failed', { topic: name, err }))
           .finally(() => {
@@ -303,19 +307,17 @@ export class TopicEntry {
     const types = this.wantedTypes();
     this.wireTypes = types;
     this.retype = false;
-    if (this.epochGone) return { topic, start: StartAt.Oldest, onGap: this.spec.onGap, snapshot: this.spec.snapshot || this.isState, types };
+    const { spec } = this;
     const at = this.resumeCursor;
-    if (at) {
-      return { topic, start: StartAt.After, cursor: at, onGap: this.spec.onGap, snapshot: this.spec.snapshot || this.isState, types };
-    }
+    this.wireOnGap = this.epochGone && at ? OnGap.FromOldest : spec.onGap;
+    const base = { topic, onGap: this.wireOnGap, types };
+    if (at) return { ...base, start: StartAt.After, cursor: at, snapshot: spec.snapshot || this.isState };
     return {
-      topic,
-      start: this.spec.start,
-      cursor: this.spec.start === StartAt.After ? this.spec.cursor : undefined,
-      lastN: this.spec.lastN,
-      onGap: this.spec.onGap,
-      snapshot: this.spec.snapshot,
-      types,
+      ...base,
+      start: spec.start,
+      cursor: spec.start === StartAt.After ? spec.cursor : undefined,
+      lastN: spec.lastN,
+      snapshot: spec.snapshot,
     };
   }
 }
@@ -510,34 +512,36 @@ export class SubscriptionRegistry {
   onGap(entry: TopicEntry, gap: Gap): boolean {
     if (entry.removed || entry.ending) return false;
     this.bind(entry, gap.topicId);
-    const info: GapInfo = {
-      reason: gap.reason,
-      requested: gap.requested,
-      oldest: gap.oldest,
-      latest: gap.latest,
-      resumed: gap.resumed,
-    };
-    this.opts.logger.info('gap', { topic: entry.name, reason: GapReason[gap.reason], resumed: gap.resumed });
-    if (!gap.resumed) {
+    const { reason, requested, oldest, latest, resumed } = gap;
+    const info: GapInfo = { reason, requested, oldest, latest, resumed };
+    this.opts.logger.info('gap', { topic: entry.name, reason: GapReason[reason], resumed });
+    if (!resumed) {
       const err = new RealtimeError(Code.InvalidCursor, {
-          message: `events after the cursor are gone (${GapReason[gap.reason] ?? gap.reason}) and onGap is "fail"`,
+          message: `events after the cursor are gone (${GapReason[reason] ?? reason}) and onGap is "fail"`,
           topic: entry.name,
           topicId: gap.topicId,
         });
       this.drainTerminal(entry, async (l) => { await l.onGap(info); await l.onFailed(err); });
       return false;
     }
-    entry.epochGone = gap.reason === GapReason.EpochLost && !gap.latest;
+    const at = entry.resumeCursor;
+    const lost = reason === GapReason.EpochLost;
+    const gone = lost && !latest;
+    // The gap the listeners handled when the new epoch was empty, and all since then follows it.
+    const handled = entry.epochGone && lost && sameCursor(requested, at) && (gone || oldest?.seq === 1n);
+    entry.epochGone = gone;
+    if (handled) return true;
     // The node skipped to live, so nothing up to `latest` will come. Asking
     // after the old cursor again would repeat the gap and skip later events.
-    const skippedTo = entry.spec.onGap === OnGap.FromLatest && gap.latest && isAfter(gap.latest, entry.received) ? gap.latest : undefined;
-    if (skippedTo) entry.received = skippedTo;
-    const listeners = [...entry.listeners];
-    const gen = entry.positionGen;
-    this.run(entry, async () => {
-      await Promise.all(listeners.map((l) => l.onGap(info)));
-      if (skippedTo) await this.processed(entry, skippedTo, gen);
-    });
+    // An empty new epoch has no position yet: the old one stands for it.
+    const { onGap } = entry.spec;
+    const to = onGap === OnGap.FromLatest && (gone || onGap === entry.wireOnGap) ? (latest ?? at ?? requested) : undefined;
+    this.each(entry, (l) => l.onGap(info));
+    if (to && (gone || isAfter(to, entry.received))) {
+      entry.received = to;
+      const gen = entry.positionGen;
+      this.run(entry, () => this.processed(entry, to, gen, gone), 0);
+    }
     return true;
   }
 
@@ -678,7 +682,7 @@ export class SubscriptionRegistry {
       entry.wire = 'idle';
       entry.retype = false;
       // Resubscribing asks after `received` again, so a gap missed meanwhile is
-      // reported. After a gap that skips to live it would skip events instead.
+      // reported. After a gap that skips to live, `subscribeBody` needs to know.
       if (entry.spec.onGap !== OnGap.FromLatest) entry.epochGone = false;
       // The committed maps are untouched by a partial snapshot.
       if (entry.snapshotBuf) entry.stateLatest = undefined;
@@ -923,12 +927,16 @@ export class SubscriptionRegistry {
     });
   }
 
-  private async processed(entry: TopicEntry, c: Cursor, gen: number): Promise<void> {
+  /** Saves `c`, and with `gone` that the epoch after it was empty, so an app that reloads gets what is published until then. */
+  private async processed(entry: TopicEntry, c: Cursor, gen: number, gone = false): Promise<void> {
     if (entry.removed || gen !== entry.positionGen) return; // the position was replaced since
     entry.processed = c;
     if (entry.isState && entry.allowed.length === 0) return; // a state topic on a node before mixed delivery support: snapshots resume it
     try {
-      await this.cursorWrite(entry, gen, () => this.opts.cursorStore.set(entry.name, c));
+      await this.cursorWrite(entry, gen, async () => {
+        await this.opts.cursorStore.set(entry.name, c);
+        if (gone) await this.opts.cursorStore.set(epochGoneKey(entry.name), c);
+      });
     } catch (err) {
       this.opts.logger.warn('cursor store set failed', { topic: entry.name, err });
     }

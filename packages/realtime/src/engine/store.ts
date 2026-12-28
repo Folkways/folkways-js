@@ -136,7 +136,7 @@ export class ScopedStore {
     const allowed = (topic: string) => capabilities.some((c) => c.ops.includes('subscribe') && topicMatches(c.topic, topic));
     for (const family of [KEYS.cursor, KEYS.messages, KEYS.values]) {
       for (const key of await this.keys(family)) {
-        const topic = decodeURIComponent(key.slice(family.length).split('/')[0]!);
+        const topic = decodeURIComponent(key.slice(family.length).split('/')[0]!).trimEnd(); // also of an `epochGoneKey`
         if (!allowed(topic)) await this.delete(key);
       }
     }

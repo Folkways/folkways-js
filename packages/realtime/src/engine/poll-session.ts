@@ -455,7 +455,7 @@ export class PollSession implements Session {
   /** Where the next poll of an established topic starts. */
   private pollBody(e: TopicEntry, recheck: boolean, forceSnapshot = false): SubscribeBody {
     const topic = { name: e.name };
-    const onGap = e.spec.onGap;
+    const onGap = (e.wireOnGap = e.spec.onGap);
     const types = e.wantedTypes();
     e.wireTypes = types;
     e.retype = false;

@@ -13,6 +13,14 @@ export interface CursorStore {
   delete?(topic: string): void | Promise<void>;
 }
 
+/**
+ * Where the cursor of a topic is kept a second time once the gap after it was
+ * handled and led to an epoch with no event yet. It counts while it equals the
+ * topic's own cursor, whose stored form older versions of the SDK read too. No
+ * topic name ends in a newline.
+ */
+export const epochGoneKey = (topic: string): string => `${topic}\n`;
+
 /** Keeps cursors in memory (tests). */
 export function memoryCursorStore(): CursorStore {
   const map = new Map<string, Cursor>();
