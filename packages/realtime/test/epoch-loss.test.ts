@@ -15,7 +15,8 @@ const nodes: Node[] = [];
 /**
  * A node with one Durable topic that a crash moves to a new epoch. `keeps`:
  * it still replays the events of the epochs before (a node with a disk log
- * that can read them), else they are gone.
+ * that can read them), else they are gone. `names`: its gaps carry the epoch
+ * they lead to.
  */
 class Node {
   readonly stream = new FakeStreamTransport();
@@ -28,7 +29,7 @@ class Node {
   private wake = new Set<() => void>();
   private stopped = false;
 
-  constructor(private readonly keeps: boolean) {
+  constructor(private readonly keeps: boolean, private readonly names: boolean) {
     nodes.push(this);
     void this.serve();
   }
@@ -106,7 +107,7 @@ class Node {
     for (const e of this.epochs.filter((x) => x.epoch > at.epoch)) {
       const skip = body.onGap === OnGap.FromLatest;
       if (e !== this.current && (skip || !e.events.length)) continue;
-      out.push({ corr: first ? corr : 0n, msg: { type: 'gap', topicId: ID, reason: GapReason.EpochLost, requested: at, ...this.range(e), resumed: true } });
+      out.push({ corr: first ? corr : 0n, msg: { type: 'gap', topicId: ID, reason: GapReason.EpochLost, requested: at, ...this.range(e), resumed: true, epoch: this.names ? e.epoch : undefined } });
       first = false;
       if (!skip) replay({ epoch: e.epoch, seq: 0n });
       at = { epoch: e.epoch, seq: BigInt(e.events.length) };
@@ -193,7 +194,7 @@ afterEach(async () => {
   for (const n of nodes.splice(0)) n.end();
 });
 
-describe.each([['websocket', false], ['http', false], ['websocket', true], ['http', true]] as const)('epochs lost over %s (old epochs replayable: %s)', (transport, keeps) => {
+describe.each((['websocket', 'http'] as const).flatMap((transport) => [false, true].flatMap((keeps) => [false, true].map((names) => [transport, keeps, names] as const))))('epochs lost over %s (old epochs replayable: %s, gaps name the epoch: %s)', (transport, keeps, names) => {
   describe.each(['reconnect', 'reload'] as const)('across a %s', (how) => {
     /** Runs `during` while the app has no connection, by either way. */
     const away = async (node: Node, app: App, during: () => void) => {
@@ -205,7 +206,7 @@ describe.each([['websocket', false], ['http', false], ['websocket', true], ['htt
     };
     /** An app that read `a1`, and then heard that the next epoch is empty. */
     const afterEmptyEpoch = async (onGap: 'from-latest' | 'from-oldest') => {
-      const node = new Node(keeps);
+      const node = new Node(keeps, names);
       const app = new App(node, transport, onGap);
       node.publish('a1');
       app.open();
@@ -216,10 +217,10 @@ describe.each([['websocket', false], ['http', false], ['websocket', true], ['htt
       return { node, app };
     };
 
-    it('reports an epoch that is still empty once with from-latest, and at each session with from-oldest', async () => {
+    it('reports an epoch that is still empty once, but at each session with from-oldest from a node that can not name it', async () => {
       for (const onGap of ['from-latest', 'from-oldest'] as const) {
         const { node, app } = await afterEmptyEpoch(onGap);
-        const again = onGap === 'from-oldest' ? ['gap(empty)'] : [];
+        const again = onGap === 'from-oldest' && !names ? ['gap(empty)'] : [];
         await away(node, app, () => {});
         await app.expect('a1', 'gap(empty)', ...again);
         await away(node, app, () => {});
@@ -232,13 +233,14 @@ describe.each([['websocket', false], ['http', false], ['websocket', true], ['htt
     it.each(['from-latest', 'from-oldest'] as const)('delivers what the new epoch got while away (%s)', async (onGap) => {
       const { node, app } = await afterEmptyEpoch(onGap);
       await away(node, app, () => node.publish('b1', 'b2'));
-      // The node can't say that this is the epoch found empty, so the gap comes again.
-      await app.expect('a1', 'gap(empty)', 'gap(2:1)', 'b1', 'b2');
+      // A node that doesn't name epochs can't say that this is the one found empty, so the gap comes again.
+      const again = names ? [] : ['gap(2:1)'];
+      await app.expect('a1', 'gap(empty)', ...again, 'b1', 'b2');
       node.publish('b3');
-      await app.expect('a1', 'gap(empty)', 'gap(2:1)', 'b1', 'b2', 'b3');
+      await app.expect('a1', 'gap(empty)', ...again, 'b1', 'b2', 'b3');
       await until(() => app.saved() === '2:3');
       await away(node, app, () => node.publish('b4'));
-      await app.expect('a1', 'gap(empty)', 'gap(2:1)', 'b1', 'b2', 'b3', 'b4');
+      await app.expect('a1', 'gap(empty)', ...again, 'b1', 'b2', 'b3', 'b4');
     });
 
     it.each(['from-latest', 'from-oldest'] as const)('reports an epoch lost after the empty one (%s)', async (onGap) => {
@@ -248,9 +250,28 @@ describe.each([['websocket', false], ['http', false], ['websocket', true], ['htt
         node.crash();
         node.publish('c1');
       });
-      const kept = keeps ? ['gap(2:1)', 'b1', 'b2'] : [];
-      await app.expect('a1', 'gap(empty)', ...kept, 'gap(3:1)', 'c1');
+      const kept = keeps ? [...(names ? [] : ['gap(2:1)']), 'b1', 'b2'] : [];
+      // From the start of a known epoch, the app's own policy holds at the next gap.
+      const next = names && onGap === 'from-latest' ? [] : ['c1'];
+      await app.expect('a1', 'gap(empty)', ...kept, 'gap(3:1)', ...next);
       await until(() => app.saved() === '3:1');
+    });
+
+    // Without the epoch's name this gap looks like the one before, and from-latest leaves it out.
+    it.runIf(names).each(['from-latest', 'from-oldest'] as const)('reports an epoch lost after the empty one when the next is empty too (%s)', async (onGap) => {
+      const { node, app } = await afterEmptyEpoch(onGap);
+      await until(() => app.saved() === '2:0');
+      await away(node, app, () => {
+        node.publish('b1', 'b2');
+        node.crash();
+      });
+      const kept = keeps ? ['b1', 'b2'] : [];
+      await app.expect('a1', 'gap(empty)', ...kept, 'gap(empty)');
+      await until(() => app.saved() === '3:0');
+      await away(node, app, () => {});
+      await app.expect('a1', 'gap(empty)', ...kept, 'gap(empty)');
+      node.publish('c1');
+      await app.expect('a1', 'gap(empty)', ...kept, 'gap(empty)', 'c1');
     });
 
     it.each(['from-latest', 'from-oldest'] as const)('reports every loss over several crashes (%s)', async (onGap) => {
@@ -263,9 +284,10 @@ describe.each([['websocket', false], ['http', false], ['websocket', true], ['htt
           node.publish(`${e}2`);
         });
         const epoch = 2 + i;
-        // From the second round on, the app's cursor is in the epoch that got `x1`.
-        const own = i === 0 ? [`gap(${epoch}:1)`] : [];
-        const skips = onGap === 'from-latest' && i > 0 ? [] : [`${e}2`];
+        // From the second round on, the app's cursor is in the epoch that got `x1`; if the gaps name epochs, from the first.
+        const known = i > 0 || names;
+        const own = known ? [] : [`gap(${epoch}:1)`];
+        const skips = onGap === 'from-latest' && known ? [] : [`${e}2`];
         log.push(...(keeps ? [...own, `${e}1`] : []), `gap(${epoch + 1}:1)`, ...skips);
         await app.expect(...log);
         await until(() => String(app.saved()).trim() === `${epoch + 1}:1`);

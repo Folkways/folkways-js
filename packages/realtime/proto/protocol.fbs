@@ -361,6 +361,10 @@ table Gap {
   oldest: Cursor;
   latest: Cursor;
   resumed: bool;
+  // The epoch the reader goes on in after the gap, also while it holds no
+  // event and `oldest` and `latest` are absent. A reader that then resumes
+  // after (epoch, 0) misses nothing. 0 from older nodes.
+  epoch: ulong;
 }
 
 table Flow {

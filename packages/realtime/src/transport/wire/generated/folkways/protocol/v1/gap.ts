@@ -56,8 +56,13 @@ resumed():boolean {
   return offset ? !!this.bb!.readInt8(this.bb_pos + offset) : false;
 }
 
+epoch():bigint {
+  const offset = this.bb!.__offset(this.bb_pos, 16);
+  return offset ? this.bb!.readUint64(this.bb_pos + offset) : BigInt('0');
+}
+
 static startGap(builder:flatbuffers.Builder) {
-  builder.startObject(6);
+  builder.startObject(7);
 }
 
 static addTopicId(builder:flatbuffers.Builder, topicId:bigint) {
@@ -82,6 +87,10 @@ static addLatest(builder:flatbuffers.Builder, latestOffset:flatbuffers.Offset) {
 
 static addResumed(builder:flatbuffers.Builder, resumed:boolean) {
   builder.addFieldInt8(5, +resumed, +false);
+}
+
+static addEpoch(builder:flatbuffers.Builder, epoch:bigint) {
+  builder.addFieldInt64(6, epoch, BigInt('0'));
 }
 
 static endGap(builder:flatbuffers.Builder):flatbuffers.Offset {

@@ -263,6 +263,8 @@ export interface Gap {
   readonly oldest?: Cursor;
   readonly latest?: Cursor;
   readonly resumed: boolean;
+  /** The epoch that follows the gap, even with no event in it yet. Absent or 0 from older nodes. */
+  readonly epoch?: bigint;
 }
 
 /** Packet clock paired with the local monotonic time at decode. */

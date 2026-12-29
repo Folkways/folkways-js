@@ -513,7 +513,7 @@ export class SubscriptionRegistry {
   onGap(entry: TopicEntry, gap: Gap): boolean {
     if (entry.removed || entry.ending) return false;
     this.bind(entry, gap.topicId);
-    const { reason, requested, oldest, latest, resumed } = gap;
+    const { reason, requested, oldest, latest, resumed, epoch } = gap;
     const info: GapInfo = { reason, requested, oldest, latest, resumed };
     this.opts.logger.info('gap', { topic: entry.name, reason: GapReason[reason], resumed });
     if (!resumed) {
@@ -527,7 +527,9 @@ export class SubscriptionRegistry {
     }
     const at = entry.resumeCursor;
     const lost = reason === GapReason.EpochLost;
-    const gone = lost && !latest;
+    // The start of an epoch with no event yet is a position like any other, if the node names the epoch.
+    const start = lost && !latest && epoch ? { epoch, seq: 0n } : undefined;
+    const gone = lost && !latest && !start;
     // The gap the listeners handled. Once the current epoch has events, a gap
     // is reported again: the node doesn't say which epoch was the empty one,
     // so another may have come and gone since, and its events with it.
@@ -538,7 +540,7 @@ export class SubscriptionRegistry {
     // after the old cursor again would repeat the gap and skip later events.
     // An empty new epoch has no position yet: the old one stands for it.
     const { onGap } = entry.spec;
-    const to = onGap === OnGap.FromLatest && (gone || onGap === entry.wireOnGap) ? (latest ?? at ?? requested) : undefined;
+    const to = start ?? (onGap === OnGap.FromLatest && (gone || onGap === entry.wireOnGap) ? (latest ?? at ?? requested) : undefined);
     this.each(entry, (l) => l.onGap(info));
     if (to && (gone || isAfter(to, entry.received))) {
       entry.received = to;

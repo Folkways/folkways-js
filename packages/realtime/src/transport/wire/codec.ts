@@ -371,6 +371,7 @@ function decodeServerBody(f: fb.ServerFrame, total: number): ServerMsg {
         oldest: cursorOf(b.oldest()),
         latest: cursorOf(b.latest()),
         resumed: b.resumed(),
+        epoch: b.epoch(),
       };
     }
     case B.Flow: {
