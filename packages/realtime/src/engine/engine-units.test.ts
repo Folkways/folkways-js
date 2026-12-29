@@ -878,7 +878,7 @@ describe('SubscriptionRegistry', () => {
 
   it('resumes after what a from-latest gap skipped, so a drop right after it loses nothing', async () => {
     const latest = { epoch: 2n, seq: 4n };
-    const gap = { topicId: 1n, reason: GapReason.EpochLost, latest, resumed: true };
+    const gap = { topicId: 1n, reason: GapReason.EpochLost, oldest: { epoch: 2n, seq: 1n }, latest, resumed: true };
     const seen = { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, 1n, 'one')] };
     for (const [onGap, cursor] of [[OnGap.FromLatest, latest], [OnGap.FromOldest, { epoch: 1n, seq: 1n }]] as const) {
       const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
@@ -951,7 +951,7 @@ describe('SubscriptionRegistry', () => {
       await e.loading;
       e.subscribeBody();
       r.onDeliver(e, { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, 1n, 'one')] });
-      r.onGap(e, { topicId: 1n, reason: GapReason.EpochLost, latest, resumed: true });
+      r.onGap(e, { topicId: 1n, reason: GapReason.EpochLost, oldest: { epoch: 2n, seq: 1n }, latest, resumed: true });
       await e.chain;
       expect(duringGap).toEqual({ epoch: 1n, seq: 1n });
       expect(await store.get('chat/skip')).toEqual(saved);
