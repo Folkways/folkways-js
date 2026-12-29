@@ -20,7 +20,7 @@ const nodes: Node[] = [];
 class Node {
   readonly stream = new FakeStreamTransport();
   readonly http = new FakeRequestTransport((path, _token, frames, signal) => this.request(path, frames as never, signal));
-  private epochs: { epoch: bigint; events: string[] }[] = [{ epoch: 1n, events: [] }];
+  private epochs: { epoch: bigint; events: string[]; expired: number }[] = [{ epoch: 1n, events: [], expired: 0 }];
   private live = new Set<FakeConn>();
   private up = true;
   /** Counts the times the node went away: a poll held over one of them fails. */
@@ -59,8 +59,13 @@ class Node {
     this.stream.refuse = 0;
   }
 
+  /** Every event it holds expires. */
+  expire(): void {
+    for (const e of this.epochs) e.expired = e.events.length;
+  }
+
   crash(): void {
-    const next = { epoch: this.current.epoch + 1n, events: [] };
+    const next = { epoch: this.current.epoch + 1n, events: [], expired: 0 };
     this.epochs = this.keeps ? [...this.epochs, next] : [next];
   }
 
@@ -74,8 +79,10 @@ class Node {
     this.wake.clear();
   }
 
-  private range({ epoch, events } = this.current): { oldest?: Cursor; latest?: Cursor } {
-    return events.length ? { oldest: { epoch, seq: 1n }, latest: { epoch, seq: BigInt(events.length) } } : {};
+  private range({ epoch, events, expired } = this.current): { oldest?: Cursor; latest?: Cursor } {
+    if (!events.length) return {};
+    const latest = { epoch, seq: BigInt(events.length) };
+    return expired < events.length ? { oldest: { epoch, seq: BigInt(expired) + 1n }, latest } : { latest };
   }
 
   private deliver(after: Cursor): ServerFrame {
@@ -94,7 +101,13 @@ class Node {
     };
     let first = true;
     let at = body.start === StartAt.After ? body.cursor! : { epoch: this.current.epoch, seq: body.start === StartAt.Oldest ? 0n : BigInt(this.current.events.length) };
-    if (this.epochs.some((e) => e.epoch === at.epoch)) {
+    const held = this.epochs.find((e) => e.epoch === at.epoch);
+    if (held && at.seq < BigInt(held.expired)) {
+      out.push({ corr, msg: { type: 'gap', topicId: ID, reason: GapReason.Expired, requested: at, ...this.range(held), resumed: true } });
+      first = false;
+      at = { epoch: at.epoch, seq: BigInt(held.expired) };
+    }
+    if (held) {
       const { length } = out;
       replay(at);
       if (out.length > length) {
@@ -108,7 +121,7 @@ class Node {
       if (e !== this.current && (skip || !e.events.length)) continue;
       out.push({ corr: first ? corr : 0n, msg: { type: 'gap', topicId: ID, reason: GapReason.EpochLost, requested: at, ...this.range(e), resumed: true } });
       first = false;
-      if (!skip) replay({ epoch: e.epoch, seq: 0n });
+      if (!skip) replay({ epoch: e.epoch, seq: BigInt(e.expired) });
       at = { epoch: e.epoch, seq: BigInt(e.events.length) };
     }
     const news = out.length > 0;
@@ -251,6 +264,32 @@ describe.each([['websocket', false], ['http', false], ['websocket', true], ['htt
       const kept = keeps ? ['gap(2:1)', 'b1', 'b2'] : [];
       await app.expect('a1', 'gap(empty)', ...kept, 'gap(3:1)', 'c1');
       await until(() => app.saved() === '3:1');
+    });
+
+    it.each(['from-latest', 'from-oldest'] as const)('reports events once when none of them is left to replay (%s)', async (onGap) => {
+      const { node, app } = await afterEmptyEpoch(onGap);
+      await away(node, app, () => {
+        node.publish('b1', 'b2');
+        node.expire();
+      });
+      // The gap skipped to the end of the epoch, so it is not repeated: not by the next poll, nor by the next session.
+      await app.expect('a1', 'gap(empty)', 'gap(empty)');
+      await until(() => app.saved() === '2:2');
+      await new Promise((r) => setTimeout(r, 400));
+      await away(node, app, () => {});
+      await app.expect('a1', 'gap(empty)', 'gap(empty)');
+      node.publish('b3');
+      await app.expect('a1', 'gap(empty)', 'gap(empty)', 'b3');
+      await until(() => app.saved() === '2:3');
+      // The same within one epoch.
+      await away(node, app, () => {
+        node.publish('b4');
+        node.expire();
+      });
+      await app.expect('a1', 'gap(empty)', 'gap(empty)', 'b3', 'gap(empty)');
+      await new Promise((r) => setTimeout(r, 400));
+      node.publish('b5');
+      await app.expect('a1', 'gap(empty)', 'gap(empty)', 'b3', 'gap(empty)', 'b5');
     });
 
     it.each(['from-latest', 'from-oldest'] as const)('reports every loss over several crashes (%s)', async (onGap) => {

@@ -537,8 +537,9 @@ export class SubscriptionRegistry {
     // The node skipped to live, so nothing up to `latest` will come. Asking
     // after the old cursor again would repeat the gap and skip later events.
     // An empty new epoch has no position yet: the old one stands for it.
+    // With `from-oldest` that only happens when no event is left to replay.
     const { onGap } = entry.spec;
-    const to = onGap === OnGap.FromLatest && (gone || onGap === entry.wireOnGap) ? (latest ?? at ?? requested) : undefined;
+    const to = onGap === OnGap.FromLatest && (gone || onGap === entry.wireOnGap) ? (latest ?? at ?? requested) : oldest ? undefined : latest;
     this.each(entry, (l) => l.onGap(info));
     if (to && (gone || isAfter(to, entry.received))) {
       entry.received = to;
