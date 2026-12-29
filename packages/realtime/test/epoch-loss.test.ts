@@ -28,6 +28,10 @@ class Node {
   private runs = 0;
   private wake = new Set<() => void>();
   private stopped = false;
+  /** What each poll asked for. */
+  readonly polls: SubscribeBody[] = [];
+  /** Set, it holds back the answers of polls: what happens meanwhile comes between two polls. */
+  gate?: Promise<void>;
 
   constructor(private readonly keeps: boolean, private readonly names: boolean) {
     nodes.push(this);
@@ -74,6 +78,11 @@ class Node {
     this.stopped = true;
     this.stop();
   }
+
+  lastPoll = () => this.polls[this.polls.length - 1]!;
+
+  /** Held polls answer now, with nothing. */
+  release = () => this.poke();
 
   private poke(): void {
     for (const w of [...this.wake]) w();
@@ -153,6 +162,7 @@ class Node {
     const f = frames[0]!;
     const { topics: [body], waitMs } = f.msg.poll;
     const { runs } = this;
+    this.polls.push(body!);
     let a = this.answer(f.corr, body!);
     if (!a.news && waitMs > 0) {
       await new Promise<void>((r) => {
@@ -162,6 +172,7 @@ class Node {
       if (runs !== this.runs) throw new TransportError('the node went away');
       a = this.answer(f.corr, body!);
     }
+    await this.gate;
     return { frames: [...a.frames, { corr: f.corr, msg: { type: 'pollEnd' as const, timedOut: false, more: false } }] };
   }
 }
@@ -332,5 +343,69 @@ describe.each((['websocket', 'http'] as const).flatMap((transport) => [false, tr
         await until(() => String(app.saved()).trim() === `${epoch + 1}:1`);
       }
     });
+  });
+});
+
+// While a new epoch is empty, a long poll asks after its start if the node named it. Else it has no position and asks
+// for the oldest event, where `onGap` plays no part, so it can carry the app's own policy: only a poll after the old
+// cursor needs from-oldest.
+describe.each(['from-latest', 'from-oldest'] as const)('long polls after an empty new epoch (%s)', (onGap) => {
+  const policy = onGap === 'from-latest' ? OnGap.FromLatest : OnGap.FromOldest;
+
+  it.each([false, true])('skip nothing that comes between two polls (epochs named: %s)', async (names) => {
+    const node = new Node(false, names);
+    const start = names ? StartAt.After : StartAt.Oldest;
+    const cursor = names ? { epoch: 2n, seq: 0n } : undefined;
+    const app = new App(node, 'http', onGap);
+    node.publish('a1');
+    app.open();
+    await app.expect('a1');
+    node.stop();
+    node.crash();
+    node.start();
+    await app.expect('a1', 'gap(empty)');
+    await until(() => node.lastPoll().start === start && node.lastPoll().cursor?.epoch === cursor?.epoch);
+    expect(node.lastPoll()).toMatchObject({ onGap: policy });
+    expect(node.lastPoll().cursor).toEqual(cursor);
+
+    // The held poll ends with nothing, and the events come before the next one arrives.
+    let open!: () => void;
+    node.gate = new Promise((r) => (open = r));
+    const { length } = node.polls;
+    node.release();
+    await new Promise((r) => setTimeout(r, 20));
+    node.publish('b1', 'b2');
+    node.gate = undefined;
+    open();
+    await app.expect('a1', 'gap(empty)', 'b1', 'b2');
+    expect(node.polls[length]).toMatchObject({ start, onGap: policy });
+    await until(() => node.lastPoll().cursor?.seq === 2n);
+    expect(node.lastPoll()).toMatchObject({ cursor: { epoch: 2n, seq: 2n }, onGap: policy });
+  });
+
+  // Only its name tells the epoch that was empty at one poll from another that began before the next.
+  it('report an epoch lost between two polls, if the node names epochs', async () => {
+    const node = new Node(false, true);
+    const app = new App(node, 'http', onGap);
+    node.publish('a1');
+    app.open();
+    await app.expect('a1');
+    node.stop();
+    node.crash();
+    node.start();
+    await app.expect('a1', 'gap(empty)');
+    await until(() => node.lastPoll().cursor?.epoch === 2n);
+    let open!: () => void;
+    node.gate = new Promise((r) => (open = r));
+    node.release();
+    await new Promise((r) => setTimeout(r, 20));
+    node.publish('b1', 'b2');
+    node.crash();
+    node.publish('c1');
+    node.gate = undefined;
+    open();
+    await app.expect('a1', 'gap(empty)', 'gap(3:1)', ...(onGap === 'from-latest' ? [] : ['c1']));
+    node.publish('c2');
+    await app.expect('a1', 'gap(empty)', 'gap(3:1)', ...(onGap === 'from-latest' ? [] : ['c1']), 'c2');
   });
 });
