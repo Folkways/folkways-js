@@ -27,6 +27,10 @@ class Node {
   private runs = 0;
   private wake = new Set<() => void>();
   private stopped = false;
+  /** What each poll asked for. */
+  readonly polls: SubscribeBody[] = [];
+  /** Set, it holds back the answers of polls: what happens meanwhile comes between two polls. */
+  gate?: Promise<void>;
 
   constructor(private readonly keeps: boolean) {
     nodes.push(this);
@@ -73,6 +77,11 @@ class Node {
     this.stopped = true;
     this.stop();
   }
+
+  lastPoll = () => this.polls[this.polls.length - 1]!;
+
+  /** Held polls answer now, with nothing. */
+  release = () => this.poke();
 
   private poke(): void {
     for (const w of [...this.wake]) w();
@@ -152,6 +161,7 @@ class Node {
     const f = frames[0]!;
     const { topics: [body], waitMs } = f.msg.poll;
     const { runs } = this;
+    this.polls.push(body!);
     let a = this.answer(f.corr, body!);
     if (!a.news && waitMs > 0) {
       await new Promise<void>((r) => {
@@ -161,6 +171,7 @@ class Node {
       if (runs !== this.runs) throw new TransportError('the node went away');
       a = this.answer(f.corr, body!);
     }
+    await this.gate;
     return { frames: [...a.frames, { corr: f.corr, msg: { type: 'pollEnd' as const, timedOut: false, more: false } }] };
   }
 }
@@ -310,5 +321,40 @@ describe.each([['websocket', false], ['http', false], ['websocket', true], ['htt
         await until(() => String(app.saved()).trim() === `${epoch + 1}:1`);
       }
     });
+  });
+});
+
+// While a new epoch is empty, a long poll has no position to ask after. It asks for the oldest event instead, where
+// `onGap` plays no part, so it can carry the app's own policy: only a poll after the old cursor needs from-oldest.
+describe.each(['from-latest', 'from-oldest'] as const)('long polls after an empty new epoch (%s)', (onGap) => {
+  const policy = onGap === 'from-latest' ? OnGap.FromLatest : OnGap.FromOldest;
+
+  it('skip nothing that comes between two polls, and go back to the policy of the app', async () => {
+    const node = new Node(false);
+    const app = new App(node, 'http', onGap);
+    node.publish('a1');
+    app.open();
+    await app.expect('a1');
+    node.stop();
+    node.crash();
+    node.start();
+    await app.expect('a1', 'gap(empty)');
+    await until(() => node.lastPoll().start === StartAt.Oldest);
+    expect(node.lastPoll()).toMatchObject({ onGap: policy });
+    expect(node.lastPoll().cursor).toBeUndefined();
+
+    // The held poll ends with nothing, and the events come before the next one arrives.
+    let open!: () => void;
+    node.gate = new Promise((r) => (open = r));
+    const { length } = node.polls;
+    node.release();
+    await new Promise((r) => setTimeout(r, 20));
+    node.publish('b1', 'b2');
+    node.gate = undefined;
+    open();
+    await app.expect('a1', 'gap(empty)', 'b1', 'b2');
+    expect(node.polls[length]).toMatchObject({ start: StartAt.Oldest, onGap: policy });
+    await until(() => node.lastPoll().start === StartAt.After);
+    expect(node.lastPoll()).toMatchObject({ cursor: { epoch: 2n, seq: 2n }, onGap: policy });
   });
 });
