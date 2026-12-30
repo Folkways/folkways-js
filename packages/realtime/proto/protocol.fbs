@@ -352,6 +352,10 @@ table SubAck {
   // (epoch and Event.version) when this answer was made. A poller sends
   // it back as Subscribe.state_after once it has applied the answer.
   state_latest: Cursor;
+  // The topic's current epoch, also while it holds no event and `latest` is
+  // absent. The position before its first event is (epoch, 0). 0 from older
+  // nodes.
+  epoch: ulong;
 }
 
 table Gap {

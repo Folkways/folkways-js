@@ -139,6 +139,7 @@ describe('server packets', () => {
       snapshotFollows: false,
       deliveries: [DeliveryClass.Durable, DeliveryClass.LastValue, DeliveryClass.Ephemeral],
       stateLatest: { epoch: BIG, seq: 41n },
+      epoch: BIG,
     },
     {
       type: 'gap',

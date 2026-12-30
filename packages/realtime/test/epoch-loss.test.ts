@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { type Cursor, Realtime, memoryStore } from '../src';
+import { type Cursor, Realtime, type StartFrom, type Subscription, memoryStore } from '../src';
 import { TransportError } from '../src/transport/types';
 import { DEFAULT_LIMITS, DeliveryClass, GapReason, OnGap, StartAt, type ServerFrame, type SubscribeBody } from '../src/transport/wire/model';
 import { type FakeConn, FakeRequestTransport, FakeStreamTransport, until } from './support/fake-transport';
@@ -16,7 +16,7 @@ const nodes: Node[] = [];
  * A node with one Durable topic that a crash moves to a new epoch. `keeps`:
  * it still replays the events of the epochs before (a node with a disk log
  * that can read them), else they are gone. `names`: its gaps carry the epoch
- * they lead to.
+ * they lead to, and its acks the current one.
  */
 class Node {
   readonly stream = new FakeStreamTransport();
@@ -28,6 +28,8 @@ class Node {
   private runs = 0;
   private wake = new Set<() => void>();
   private stopped = false;
+  /** How many times it answered a Subscribe, or a topic of a poll. */
+  answers = 0;
   /** What each poll asked for. */
   readonly polls: SubscribeBody[] = [];
   /** Set, it holds back the answers of polls: what happens meanwhile comes between two polls. */
@@ -103,7 +105,8 @@ class Node {
 
   /** What the node answers to a Subscribe, or to a topic of a poll. */
   private answer(corr: bigint, body: SubscribeBody): { frames: ServerFrame[]; news: boolean } {
-    const ack: ServerFrame = { corr, msg: { type: 'subAck', topicId: ID, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [DeliveryClass.Durable], ...this.range() } };
+    this.answers++;
+    const ack: ServerFrame = { corr, msg: { type: 'subAck', topicId: ID, delivery: DeliveryClass.Durable, catchingUp: false, snapshotFollows: false, deliveries: [DeliveryClass.Durable], ...this.range(), epoch: this.names ? this.current.epoch : undefined } };
     const out: ServerFrame[] = [];
     const replay = (after: Cursor) => {
       const f = this.deliver(after);
@@ -182,8 +185,9 @@ class App {
   readonly log: string[] = [];
   readonly store = memoryStore();
   private c?: Realtime;
+  private sub?: Subscription;
 
-  constructor(private readonly node: Node, private readonly transport: 'websocket' | 'http', private readonly onGap: 'from-latest' | 'from-oldest') {}
+  constructor(private readonly node: Node, private readonly transport: 'websocket' | 'http', private readonly onGap: 'from-latest' | 'from-oldest', private readonly from: StartFrom = 'oldest') {}
 
   open(): void {
     const c = (this.c = new Realtime({
@@ -197,11 +201,14 @@ class App {
     }));
     clients.push(c);
     c.connect().catch(() => {});
-    const sub = c.topic(TOPIC).subscribe((m) => void this.log.push(m.data as string), { from: 'oldest', onGap: this.onGap });
+    const sub = (this.sub = c.topic(TOPIC).subscribe((m) => void this.log.push(m.data as string), { from: this.from, onGap: this.onGap }));
     sub.on('gap', (g) => this.log.push(g.oldest ? `gap(${g.oldest.epoch}:${g.oldest.seq})` : 'gap(empty)'));
   }
 
   close = () => this.c!.close();
+
+  /** The node accepted the subscription of the current session. */
+  active = () => until(() => this.sub!.status === 'active');
 
   saved = () => this.store.get(`fw/${DEV_SEGMENT}/alice/c/${encodeURIComponent(TOPIC)}`);
 
@@ -407,5 +414,74 @@ describe.each(['from-latest', 'from-oldest'] as const)('long polls after an empt
     await app.expect('a1', 'gap(empty)', 'gap(3:1)', ...(onGap === 'from-latest' ? [] : ['c1']));
     node.publish('c2');
     await app.expect('a1', 'gap(empty)', 'gap(3:1)', ...(onGap === 'from-latest' ? [] : ['c1']), 'c2');
+  });
+});
+
+describe.each((['websocket', 'http'] as const).flatMap((transport) => [false, true].flatMap((keeps) => [false, true].map((names) => [transport, keeps, names] as const))))('a connection lost before the first event over %s (old epochs replayable: %s, epochs named: %s)', (transport, keeps, names) => {
+  const lose = async (node: Node, app: App, during: () => void) => {
+    node.stop();
+    during();
+    const { answers } = node;
+    node.start();
+    await until(() => node.answers > answers);
+    await app.active();
+  };
+  /** An app that the node accepted and that got no event yet. */
+  const quiet = async (from: StartFrom, history: string[], onGap: 'from-latest' | 'from-oldest' = 'from-oldest') => {
+    const node = new Node(keeps, names);
+    if (history.length) node.publish(...history);
+    const app = new App(node, transport, onGap, from);
+    app.open();
+    await app.active();
+    return { node, app };
+  };
+
+  it.each([['latest', ['a1']], ['latest', []], ['oldest', []], [{ last: 1 }, []]] as [StartFrom, string[]][])('delivers what was published while away (from %j, history %j)', async (from, history) => {
+    const { node, app } = await quiet(from, history);
+    await lose(node, app, () => {});
+    await lose(node, app, () => node.publish('b1', 'b2'));
+    await app.expect('b1', 'b2');
+    node.publish('b3');
+    await app.expect('b1', 'b2', 'b3');
+    await lose(node, app, () => node.publish('b4'));
+    await app.expect('b1', 'b2', 'b3', 'b4');
+  });
+
+  it.each(['from-latest', 'from-oldest'] as const)('reports the epoch it joined when that is lost (%s)', async (onGap) => {
+    const { node, app } = await quiet('latest', ['a1'], onGap);
+    await lose(node, app, () => {
+      node.publish('a2');
+      node.crash();
+      node.publish('b1');
+    });
+    const log = [...(keeps ? ['a2'] : []), 'gap(2:1)', ...(onGap === 'from-latest' ? [] : ['b1'])];
+    await app.expect(...log);
+    node.publish('b2');
+    await app.expect(...log, 'b2');
+  });
+
+  // An empty epoch without a name can't be told from the next one.
+  it.each(['from-latest', 'from-oldest'] as const)('reports the empty epoch it joined when that is lost, if the node names it (%s)', async (onGap) => {
+    const { node, app } = await quiet('latest', [], onGap);
+    await lose(node, app, () => {
+      node.publish('a1');
+      node.crash();
+      node.publish('b1');
+    });
+    const log = names ? [...(keeps ? ['a1'] : []), 'gap(2:1)', ...(onGap === 'from-latest' ? [] : ['b1'])] : ['b1'];
+    await app.expect(...log);
+    node.publish('b2');
+    await app.expect(...log, 'b2');
+  });
+
+  it('does not save a position before the first event: a reload is a new subscription', async () => {
+    const { node, app } = await quiet('latest', ['a1']);
+    await app.close();
+    expect(app.saved()).toBeUndefined();
+    node.publish('a2');
+    app.open();
+    await app.active();
+    node.publish('a3');
+    await app.expect('a3');
   });
 });

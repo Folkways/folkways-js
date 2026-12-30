@@ -7,7 +7,7 @@ import { parseCursor } from '../shared/cursor';
 import { Code } from '../shared/codes';
 import { RealtimeError, localError } from '../shared/errors';
 import { silentLogger } from '../shared/logger';
-import { AckMode, DeliveryClass, FlowAction, GapReason, OnGap, StartAt } from '../transport';
+import { AckMode, DeliveryClass, FlowAction, GapReason, OnGap, StartAt, type SubAck } from '../transport';
 import { Backoff, PollPacer } from './backoff';
 import { memoryCursorStore } from './cursor-store';
 import { Outbox } from './outbox';
@@ -17,7 +17,7 @@ import { packetize } from './packets';
 import { httpReachable } from './poll-session';
 import { TransportError } from '../transport';
 import { type FlowState, type OutboundPublish, PublishQueue } from './publish-queue';
-import { SubscriptionRegistry, type TopicListener } from './subscriptions';
+import { type SubscribeSpec, SubscriptionRegistry, type TopicListener } from './subscriptions';
 import { TokenManager, authUrlProvider, peekJwt, publishableKeyProvider } from './token';
 import { resolveOptions } from '../api/options';
 
@@ -987,6 +987,86 @@ describe('SubscriptionRegistry', () => {
     second.r.onGap(second.e, { topicId: 1n, reason: GapReason.EpochLost, requested: at, oldest: { epoch: 2n, seq: 1n }, latest: { epoch: 2n, seq: 2n }, resumed: true });
     await second.e.chain;
     expect(second.calls).toEqual(['gap']);
+  });
+
+  describe('a subscriber that lost its connection before its first event', () => {
+    const at = { epoch: 3n, seq: 10n };
+    const STREAM = [DeliveryClass.Durable];
+    const KV = [DeliveryClass.LastValue];
+    const ack = (over: Partial<SubAck> = {}): SubAck => ({ topicId: 1n, delivery: DeliveryClass.Durable, deliveries: STREAM, catchingUp: false, snapshotFollows: false, latest: at, epoch: at.epoch, ...over });
+    /** Subscribes, gets `acked`, loses the session: what it asks for next. */
+    const after = (acked: SubAck, start: Partial<SubscribeSpec> = {}, types?: DeliveryClass[]) => {
+      const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+      const e = r.add('chat/quiet', { ...spec, ...start }, listener(types).l);
+      e.subscribeBody();
+      r.onSubAck(e, acked);
+      const { pollCursor } = e;
+      r.sessionLost();
+      return { r, e, pollCursor, body: e.subscribeBody() };
+    };
+
+    it('continues from where it joined, whatever it started from', () => {
+      const start = { epoch: 3n, seq: 0n };
+      for (const from of [{ start: StartAt.Latest }, { start: StartAt.Oldest }, { start: StartAt.LastN, lastN: 5 }]) {
+        expect(after(ack(), from)).toMatchObject({ pollCursor: at, body: { start: StartAt.After, cursor: at } });
+        // The topic was empty: the start of its epoch is the position, or all it holds by now if that has no name.
+        expect(after(ack({ latest: undefined }), from)).toMatchObject({ pollCursor: start, body: { start: StartAt.After, cursor: start } });
+        for (const epoch of [undefined, 0n]) {
+          const { pollCursor, body } = after(ack({ latest: undefined, epoch }), from);
+          expect(pollCursor).toBeUndefined();
+          expect(body).toMatchObject({ start: StartAt.Oldest, cursor: undefined });
+        }
+      }
+    });
+
+    it('keeps the first position over the sessions that follow, and drops it for a received event', () => {
+      const { r, e } = after(ack());
+      r.onSubAck(e, ack({ latest: { epoch: 3n, seq: 12n }, catchingUp: true }));
+      r.sessionLost();
+      expect(e.subscribeBody()).toMatchObject({ cursor: at });
+      r.onSubAck(e, ack({ latest: { epoch: 3n, seq: 12n }, catchingUp: true }));
+      r.onDeliver(e, { topicId: 1n, delivery: DeliveryClass.Durable, replayed: true, events: [event(1n, 3n, 11n, 'x')] });
+      r.sessionLost();
+      expect(e.subscribeBody()).toMatchObject({ cursor: { seq: 11n } });
+    });
+
+    it('starts over when a replay was on its way, or for what has no stream position', () => {
+      expect(after(ack({ catchingUp: true }), { start: StartAt.Oldest }).body).toMatchObject({ start: StartAt.Oldest });
+      expect(after(ack({ catchingUp: true }), { start: StartAt.LastN, lastN: 5 }).body).toMatchObject({ start: StartAt.LastN, lastN: 5 });
+      expect(after(ack({ delivery: DeliveryClass.LastValue, deliveries: KV })).body).toMatchObject({ start: StartAt.Latest });
+      // Reads no stream events yet: a stream listener added later starts at its own time.
+      const { r, e, body } = after(ack({ deliveries: [...STREAM, ...KV] }), {}, KV);
+      expect(body).toMatchObject({ start: StartAt.Latest });
+      r.onSubAck(e, ack({ deliveries: [...STREAM, ...KV] }));
+      r.add('chat/quiet', spec, listener(STREAM).l);
+      expect(e.subscribeBody()).toMatchObject({ start: StartAt.Latest });
+      const later = { epoch: 3n, seq: 20n };
+      r.onSubAck(e, ack({ deliveries: [...STREAM, ...KV], latest: later }));
+      r.sessionLost();
+      expect(e.subscribeBody()).toMatchObject({ start: StartAt.After, cursor: later });
+    });
+
+    it('forgets the position once no listener reads stream events', () => {
+      const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+      const both = ack({ deliveries: [...STREAM, ...KV] });
+      const stream = listener(STREAM).l;
+      const e = r.add('chat/quiet', spec, stream);
+      r.add('chat/quiet', spec, listener(KV).l);
+      e.subscribeBody();
+      r.onSubAck(e, both);
+      r.remove(e, stream);
+      r.sessionLost();
+      e.subscribeBody();
+      r.onSubAck(e, both);
+      r.sessionLost();
+      expect(e.subscribeBody()).toMatchObject({ start: StartAt.Latest });
+    });
+
+    it('starts over once when the node rejects the position', () => {
+      const { r, e } = after(ack());
+      expect(r.onSubscribeError(e, new RealtimeError(Code.InvalidCursor))).toBe(true);
+      expect(e.subscribeBody()).toMatchObject({ start: StartAt.Latest });
+    });
   });
 
   it('drains accepted stream work before reporting a terminal gap', async () => {

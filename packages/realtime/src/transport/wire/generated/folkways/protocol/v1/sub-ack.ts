@@ -76,8 +76,13 @@ stateLatest(obj?:Cursor):Cursor|null {
   return offset ? (obj || new Cursor()).__init(this.bb_pos + offset, this.bb!) : null;
 }
 
+epoch():bigint {
+  const offset = this.bb!.__offset(this.bb_pos, 20);
+  return offset ? this.bb!.readUint64(this.bb_pos + offset) : BigInt('0');
+}
+
 static startSubAck(builder:flatbuffers.Builder) {
-  builder.startObject(8);
+  builder.startObject(9);
 }
 
 static addTopicId(builder:flatbuffers.Builder, topicId:bigint) {
@@ -122,6 +127,10 @@ static startDeliveriesVector(builder:flatbuffers.Builder, numElems:number) {
 
 static addStateLatest(builder:flatbuffers.Builder, stateLatestOffset:flatbuffers.Offset) {
   builder.addFieldStruct(7, stateLatestOffset, 0);
+}
+
+static addEpoch(builder:flatbuffers.Builder, epoch:bigint) {
+  builder.addFieldInt64(8, epoch, BigInt('0'));
 }
 
 static endSubAck(builder:flatbuffers.Builder):flatbuffers.Offset {

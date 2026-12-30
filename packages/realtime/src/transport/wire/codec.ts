@@ -359,6 +359,7 @@ function decodeServerBody(f: fb.ServerFrame, total: number): ServerMsg {
         snapshotFollows: b.snapshotFollows(),
         deliveries: decodeDeliveries(b.deliveriesLength(), (i) => b.deliveries(i), total),
         stateLatest: cursorOf(b.stateLatest()),
+        epoch: b.epoch(),
       };
     }
     case B.Gap: {

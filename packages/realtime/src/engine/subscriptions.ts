@@ -169,6 +169,13 @@ export class TopicEntry {
   hinted?: Cursor;
   /** Cursor loaded from the store when the entry was created. */
   stored?: Cursor;
+  /**
+   * Where the subscription began: the topic's position when the node accepted
+   * it with nothing to replay (epoch 0: the topic was empty, and the node did
+   * not name its epoch). Until the first event arrives, a new session goes on
+   * from here, not from the spec. Never saved: a reload is a new subscription.
+   */
+  joined?: Cursor;
   /** `SubAck.latest` of the last subscribe or poll. */
   latest?: Cursor;
   /**
@@ -291,14 +298,19 @@ export class TopicEntry {
     return out;
   }
 
-  /** Where the next long poll of an established topic continues: `received`, unless its epoch is gone. */
+  /** Where the next long poll of an established topic continues: after `received` or `joined`, unless that epoch is gone. */
   get pollCursor(): Cursor | undefined {
-    return this.epochGone ? undefined : this.received;
+    return this.epochGone ? undefined : (this.received ?? this.joinedAt);
   }
 
   /** Where to resume: the last received event, else the stored cursor. */
   get resumeCursor(): Cursor | undefined {
     return this.received ?? this.stored;
+  }
+
+  /** `joined`, if it is a position to resume after. */
+  private get joinedAt(): Cursor | undefined {
+    return this.joined?.epoch ? this.joined : undefined;
   }
 
   /** The `Subscribe` body for (re)subscribing this topic now. */
@@ -308,13 +320,14 @@ export class TopicEntry {
     this.wireTypes = types;
     this.retype = false;
     const { spec } = this;
-    const at = this.resumeCursor;
+    const at = this.resumeCursor ?? this.joinedAt;
     this.wireOnGap = this.epochGone && at ? OnGap.FromOldest : spec.onGap;
     const base = { topic, onGap: this.wireOnGap, types };
     if (at) return { ...base, start: StartAt.After, cursor: at, snapshot: spec.snapshot || this.isState };
     return {
       ...base,
-      start: spec.start,
+      // The topic was empty when it was joined: everything it holds by now is new.
+      start: this.joined ? StartAt.Oldest : spec.start,
       cursor: spec.start === StartAt.After ? spec.cursor : undefined,
       lastN: spec.lastN,
       snapshot: spec.snapshot,
@@ -487,7 +500,7 @@ export class SubscriptionRegistry {
    */
   onSubAck(entry: TopicEntry, ack: SubAck, quiet = false): void {
     if (entry.removed || entry.ending) return;
-    const { topicId, delivery: deliveryClass, deliveries, catchingUp, oldest, latest } = ack;
+    const { topicId, delivery: deliveryClass, deliveries, catchingUp, oldest, latest, epoch = 0n } = ack;
     this.bind(entry, topicId);
     entry.deliveryClass = deliveryClass;
     entry.allowed = deliveries;
@@ -504,6 +517,9 @@ export class SubscriptionRegistry {
     if (quiet && entry.wire === 'active') return;
     entry.wire = 'active';
     entry.everActive = true;
+    // Only stream events have a position. A replay still on its way starts over if it is cut off.
+    if (entry.isStateOnly || !covers(entry.wireTypes, [DeliveryClass.Durable])) entry.joined = undefined;
+    else if (!catchingUp && !entry.resumeCursor) entry.joined ??= latest ?? { epoch, seq: 0n };
     const info: ActiveInfo = { topicId, deliveryClass, deliveries, catchingUp, oldest, latest };
     this.opts.viewActive?.(entry.name);
     this.each(entry, (l) => l.onActive(info));
@@ -658,13 +674,14 @@ export class SubscriptionRegistry {
    */
   onSubscribeError(entry: TopicEntry, err: RealtimeError): boolean {
     if (entry.removed || entry.ending) return false;
-    if (err.code === Code.InvalidCursor && entry.resumeCursor && !entry.cursorRecovered) {
+    if (err.code === Code.InvalidCursor && (entry.resumeCursor ?? entry.joined) && !entry.cursorRecovered) {
       // A cursor ahead of the topic: forget it and start over from the spec.
       this.opts.logger.warn('cursor rejected; subscribing without it', { topic: entry.name });
       entry.cursorRecovered = true;
       entry.positionGen++;
       entry.received = undefined;
       entry.stored = undefined;
+      entry.joined = undefined;
       entry.epochGone = false;
       void this.cursorWrite(entry, entry.positionGen, () => this.opts.cursorStore.delete?.(entry.name)).catch(() => {});
       entry.wire = 'idle';

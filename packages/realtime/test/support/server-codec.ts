@@ -166,6 +166,7 @@ function body(b: B, m: ServerMsg): [fb.ServerBody, number] {
       fb.SubAck.addSnapshotFollows(b, m.snapshotFollows);
       if (deliveries) fb.SubAck.addDeliveries(b, deliveries);
       cursorField(b, fb.SubAck.addStateLatest, m.stateLatest);
+      fb.SubAck.addEpoch(b, m.epoch ?? 0n);
       return [S.SubAck, fb.SubAck.endSubAck(b)];
     }
     case 'gap':
