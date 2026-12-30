@@ -1,8 +1,8 @@
-import { type Cursor, formatCursor, parseCursor } from '../shared/cursor';
+import { formatCursor, parseCursor } from '../shared/cursor';
 import type { Logger } from '../shared/logger';
 import { topicMatches } from '../shared/topic';
 import type { WireCapability } from '../transport';
-import type { CursorStore } from './cursor-store';
+import type { CursorStore, SavedCursor } from './cursor-store';
 
 /**
  * The local store port: a small string key-value interface.
@@ -142,7 +142,11 @@ export class ScopedStore {
     }
   }
 
-  /** Cursors per topic, as the subscription registry reads and writes them. */
+  /**
+   * Cursors per topic, as the subscription registry reads and writes them.
+   * `epochGone` is a space after the cursor: part of the same record, so both
+   * are saved or neither is, and ignored by older versions of the SDK.
+   */
   cursors(): CursorStore {
     const key = (topic: string) => KEYS.cursor + encodeURIComponent(topic);
     const rememberInactive = (topic: string, prefix: string) => {
@@ -166,17 +170,18 @@ export class ScopedStore {
         const prefix = await this.scope();
         if (gen !== this.generation) return undefined;
         const value = await this.store.get(prefix + key(topic));
-        return gen === this.generation ? parseCursor(value) : undefined;
+        const c = gen === this.generation ? parseCursor(value) : undefined;
+        return c && value!.endsWith(' ') ? { ...c, epochGone: true } : c;
       },
-      set: async (topic, c: Cursor) => {
+      set: async (topic, c: SavedCursor) => {
         const gen = this.generation;
         const prefix = await this.scope();
         if (gen !== this.generation) return;
         // Pin the prefix across asynchronous reads and writes.
         const prev = parseCursor(await this.store.get(prefix + key(topic)));
         if (gen !== this.generation) return;
-        if (prev && prev.epoch === c.epoch && prev.seq >= c.seq) return;
-        await this.store.set(prefix + key(topic), formatCursor(c));
+        if (prev && prev.epoch === c.epoch && (prev.seq > c.seq || (prev.seq === c.seq && !c.epochGone))) return;
+        await this.store.set(prefix + key(topic), formatCursor(c) + (c.epochGone ? ' ' : ''));
         if (gen === this.generation) rememberInactive(topic, prefix);
       },
       delete: async (topic) => {

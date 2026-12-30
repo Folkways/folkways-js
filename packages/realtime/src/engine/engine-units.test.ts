@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FakeRequestTransport } from '../../test/support/fake-transport';
 import { event } from '../../test/support/server-codec';
 import { mintToken } from '../../test/support/token';
+import { parseCursor } from '../shared/cursor';
 import { Code } from '../shared/codes';
 import { RealtimeError, localError } from '../shared/errors';
 import { silentLogger } from '../shared/logger';
@@ -297,6 +298,36 @@ describe('ScopedStore', () => {
     expect(await cursors.get('active')).toEqual({ epoch: 1n, seq: 1n });
     expect(await cursors.get('t/0')).toBeUndefined();
     expect((await raw.keys('fw/s/u/c/')).length).toBe(1025);
+  });
+
+  it('keeps in one record that the epoch after a cursor was empty, and removes both together', async () => {
+    const raw = memoryStore();
+    const s = new ScopedStore(raw, silentLogger);
+    s.setScope('fw/s/u/');
+    const cursors = s.cursors();
+    const at = { epoch: 1n, seq: 5n };
+    const gone = { ...at, epochGone: true };
+    cursors.retain?.('chat/a');
+    await cursors.set('chat/a', at);
+    await cursors.set('chat/a', gone);
+    await cursors.set('chat/a', at); // the same position again, as another tab saves it
+    expect(await cursors.get('chat/a')).toEqual(gone);
+    // Older versions of the SDK read the record as the plain cursor.
+    expect(parseCursor(await raw.get('fw/s/u/c/chat%2Fa'))).toEqual(at);
+    await cursors.set('chat/a', { epoch: 1n, seq: 3n, epochGone: true }); // behind: another tab is ahead
+    expect(await cursors.get('chat/a')).toEqual(gone);
+    // Unsubscribing keeps it for the next subscriber, the next position replaces it.
+    cursors.release?.('chat/a');
+    expect(await cursors.get('chat/a')).toEqual(gone);
+    await cursors.set('chat/a', { epoch: 2n, seq: 1n });
+    expect(await cursors.get('chat/a')).toEqual({ epoch: 2n, seq: 1n });
+
+    await cursors.set('chat/deleted', gone);
+    await cursors.delete?.('chat/deleted');
+    await cursors.set('chat/evicted', gone);
+    for (let i = 0; i < 1024; i++) await cursors.set('t/' + i, at);
+    expect((await raw.keys('fw/s/u/')).filter((k) => !k.includes('/t%2F'))).toEqual([]);
+    expect((await raw.keys('fw/s/u/')).length).toBe(1024);
   });
 
   it('waits for the scope, keeps cursors forward-only and prunes topics no longer granted', async () => {
@@ -843,6 +874,119 @@ describe('SubscriptionRegistry', () => {
     await e.chain;
     expect(calls).toEqual(['event:1', 'event:2', 'event:3', 'ended:Forbidden']);
     expect(e.processed).toEqual({ epoch: 1n, seq: 3n });
+  });
+
+  it('resumes after what a from-latest gap skipped, so a drop right after it loses nothing', async () => {
+    const latest = { epoch: 2n, seq: 4n };
+    const gap = { topicId: 1n, reason: GapReason.EpochLost, oldest: { epoch: 2n, seq: 1n }, latest, resumed: true };
+    const seen = { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, 1n, 'one')] };
+    for (const [onGap, cursor] of [[OnGap.FromLatest, latest], [OnGap.FromOldest, { epoch: 1n, seq: 1n }]] as const) {
+      const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+      const { l, calls } = listener();
+      const e = r.add('chat/skip', { ...spec, onGap }, l);
+      e.subscribeBody();
+      r.onDeliver(e, seen);
+      expect(r.onGap(e, gap)).toBe(true);
+      r.sessionLost();
+      // With from-oldest the events up to `latest` follow the gap: they are not skipped.
+      expect(e.subscribeBody()).toMatchObject({ start: StartAt.After, cursor });
+      r.onDeliver(e, { ...seen, events: [event(1n, 2n, 5n, 'five')] });
+      await e.chain;
+      expect(calls).toEqual(['event:1', 'gap', 'event:5']);
+    }
+  });
+
+  it('asks for everything after a from-latest gap that found the new epoch empty, and reports it once while it stays empty', async () => {
+    const seen = { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false };
+    const at = { epoch: 1n, seq: 1n };
+    const lost = { topicId: 1n, reason: GapReason.EpochLost, requested: at, resumed: true };
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    const { l, calls } = listener();
+    const e = r.add('chat/empty', { ...spec, onGap: OnGap.FromLatest }, l);
+    r.onDeliver(e, { ...seen, events: [event(1n, 1n, 1n, 'one')] });
+    e.subscribeBody();
+    r.onGap(e, lost);
+    // Still empty at the next session, then two events, then another crash.
+    r.sessionLost();
+    expect(e.subscribeBody()).toMatchObject({ start: StartAt.After, cursor: at, onGap: OnGap.FromOldest });
+    r.onGap(e, lost);
+    r.sessionLost();
+    expect(e.subscribeBody()).toMatchObject({ start: StartAt.After, cursor: at, onGap: OnGap.FromOldest });
+    r.onGap(e, { ...lost, oldest: { epoch: 2n, seq: 1n }, latest: { epoch: 2n, seq: 2n } });
+    r.onDeliver(e, { ...seen, events: [event(1n, 2n, 1n, 'b1'), event(1n, 2n, 2n, 'b2')] });
+    r.onGap(e, { ...lost, requested: { epoch: 2n, seq: 2n }, oldest: { epoch: 3n, seq: 1n }, latest: { epoch: 3n, seq: 1n } });
+    r.onDeliver(e, { ...seen, events: [event(1n, 3n, 1n, 'c1')] });
+    await e.chain;
+    expect(calls.filter((c) => c !== 'resync')).toEqual(['event:1', 'gap', 'gap', 'event:1', 'event:2', 'gap', 'event:1']);
+    // From here on its own policy applies again.
+    r.sessionLost();
+    expect(e.subscribeBody()).toMatchObject({ start: StartAt.After, cursor: { epoch: 3n, seq: 1n }, onGap: OnGap.FromLatest });
+  });
+
+  it('reports the gap again when events of the new epoch expired meanwhile', async () => {
+    const at = { epoch: 1n, seq: 1n };
+    const lost = { topicId: 1n, reason: GapReason.EpochLost, requested: at, resumed: true };
+    const r = new SubscriptionRegistry({ cursorStore: memoryCursorStore(), logger: silentLogger, onChange: () => {} });
+    const { l, calls } = listener();
+    const e = r.add('chat/late', { ...spec, onGap: OnGap.FromLatest }, l);
+    r.onDeliver(e, { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, 1n, 'one')] });
+    e.subscribeBody();
+    r.onGap(e, lost);
+    r.sessionLost();
+    e.subscribeBody();
+    r.onGap(e, { ...lost, oldest: { epoch: 2n, seq: 7n }, latest: { epoch: 2n, seq: 7n } });
+    r.onDeliver(e, { topicId: 1n, delivery: DeliveryClass.Durable, replayed: true, events: [event(1n, 2n, 7n, 'b7')] });
+    await e.chain;
+    expect(calls.filter((c) => c !== 'resync')).toEqual(['event:1', 'gap', 'gap', 'event:7']);
+  });
+
+  it('saves what a from-latest gap skipped once the gap was handled, so a reload does not repeat it', async () => {
+    const latest = { epoch: 2n, seq: 4n };
+    for (const [onGap, saved] of [[OnGap.FromLatest, latest], [OnGap.FromOldest, { epoch: 1n, seq: 1n }]] as const) {
+      const store = memoryCursorStore();
+      const r = new SubscriptionRegistry({ cursorStore: store, logger: silentLogger, onChange: () => {} });
+      let duringGap: unknown;
+      const l = { ...listener().l, onGap: async () => { duringGap = await store.get('chat/skip'); } };
+      const e = r.add('chat/skip', { ...spec, onGap }, l);
+      await e.loading;
+      e.subscribeBody();
+      r.onDeliver(e, { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, 1n, 'one')] });
+      r.onGap(e, { topicId: 1n, reason: GapReason.EpochLost, oldest: { epoch: 2n, seq: 1n }, latest, resumed: true });
+      await e.chain;
+      expect(duringGap).toEqual({ epoch: 1n, seq: 1n });
+      expect(await store.get('chat/skip')).toEqual(saved);
+    }
+  });
+
+  it('reports the gap again after a reload when saving that it was handled failed', async () => {
+    const at = { epoch: 1n, seq: 1n };
+    const raw = memoryStore();
+    let full = false;
+    const store = () => {
+      const s = new ScopedStore({ ...raw, set: (k, v) => { if (full) throw new Error('quota'); return raw.set(k, v); } }, silentLogger);
+      s.setScope('fw/s/u/');
+      return s.cursors();
+    };
+    const load = async () => {
+      const r = new SubscriptionRegistry({ cursorStore: store(), logger: silentLogger, onChange: () => {} });
+      const { l, calls } = listener();
+      const e = r.add('chat/full', { ...spec, onGap: OnGap.FromLatest }, l);
+      await e.loading;
+      return { r, e, calls, asked: e.subscribeBody() };
+    };
+    const first = await load();
+    first.r.onDeliver(first.e, { topicId: 1n, delivery: DeliveryClass.Durable, replayed: false, events: [event(1n, 1n, 1n, 'one')] });
+    await first.e.chain;
+    full = true;
+    first.r.onGap(first.e, { topicId: 1n, reason: GapReason.EpochLost, requested: at, resumed: true });
+    await first.e.chain;
+    // The record is as it was: nothing half saved.
+    expect(await raw.get('fw/s/u/c/chat%2Ffull')).toBe('1:1');
+    const second = await load();
+    expect(second.asked).toMatchObject({ start: StartAt.After, cursor: at, onGap: OnGap.FromLatest });
+    second.r.onGap(second.e, { topicId: 1n, reason: GapReason.EpochLost, requested: at, oldest: { epoch: 2n, seq: 1n }, latest: { epoch: 2n, seq: 2n }, resumed: true });
+    await second.e.chain;
+    expect(second.calls).toEqual(['gap']);
   });
 
   it('drains accepted stream work before reporting a terminal gap', async () => {
