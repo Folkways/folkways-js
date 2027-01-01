@@ -82,12 +82,22 @@ describe('ownerLocks', () => {
     expect(await ownerLocks.tryAcquire('e')).toBeTypeOf('function');
   });
 
-  it('asks only this process where there are no tabs, and refuses in a browser without Web Locks', async () => {
-    vi.stubGlobal('navigator', {});
+  it.each([
+    ['Node', {}],
+    ['React Native', { window: globalThis, navigator: { product: 'ReactNative' } }],
+    ['a process with an IndexedDB of its own', { indexedDB: {} }],
+  ])('asks only this process in %s, where there are no tabs', async (_n, globals) => {
+    for (const [k, v] of Object.entries({ navigator: {}, ...globals })) vi.stubGlobal(k, v);
     const release = await ownerLocks.tryAcquire('f');
     expect(await ownerLocks.tryAcquire('f')).toBeUndefined();
     release!();
+  });
+
+  it.each(['document', 'WorkerGlobalScope'])('refuses without Web Locks where there is a %s, with or without IndexedDB', async (global) => {
+    vi.stubGlobal('navigator', {});
+    vi.stubGlobal(global, {});
+    await expect(ownerLocks.tryAcquire('g')).rejects.toThrow(/secure context/);
     vi.stubGlobal('indexedDB', {});
-    await expect(ownerLocks.tryAcquire('f')).rejects.toThrow(/secure context/);
+    await expect(ownerLocks.tryAcquire('g')).rejects.toThrow(/secure context/);
   });
 });

@@ -157,7 +157,7 @@ The promise settles when the outcome is known, or when `outbox.maxAgeMs` (10 min
 `receipt.level` tells what the node confirmed:
 
 - **`committed`:** the event is on the node's disk. The copy is deleted.
-- **`accepted`:** the node has the event but can't confirm that it is on disk, as with older nodes. A crash in the next moments can still lose it, so the copy stays for about 10 seconds more. If the connection is lost or the page reloads before that, the SDK asks the node again under the same key, within `maxAgeMs`: a node that still has the event changes nothing, and one that lost it stores it again. Over HTTP it always asks once more, and an event stored again can then come after newer ones. A node that was down for longer than `maxAgeMs` is not asked.
+- **`accepted`:** the node has the event but can't confirm that it is on disk, as with older nodes. A crash in the next moments can still lose it, so the copy stays for about 10 seconds more. If the connection is lost or the page reloads before that, the SDK asks the node again under the same key, within `maxAgeMs`: a node that still has the event changes nothing, and one that lost it stores it again. Over HTTP it always asks once more, and an event stored again can then come after newer ones. A node that was down for longer than `maxAgeMs` is not asked. An older node remembers the last 10,000 keys of a topic and can't say when one is gone: asked again after more events than that, it stores the event twice.
 
 Some publishes can't be settled safely: no answer came in time, the node can't tell whether it has the event, or it refused a publish nobody was waiting for any more. The SDK neither sends these again nor drops them. Show them to the user, or decide in code:
 

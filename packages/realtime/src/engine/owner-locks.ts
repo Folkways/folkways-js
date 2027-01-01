@@ -19,12 +19,20 @@ function heldHere(): Set<string> {
   return (g[HELD] ??= new Set());
 }
 
+/**
+ * A page or a worker of a browser: others of its origin can share its storage,
+ * whatever store the app uses. `window` says nothing, React Native has one.
+ */
+function inBrowser(): boolean {
+  const g = globalThis as { document?: unknown; WorkerGlobalScope?: unknown };
+  return g.document !== undefined || g.WorkerGlobalScope !== undefined;
+}
+
 function webLock(name: string): Promise<(() => void) | undefined> {
-  const g = globalThis as { navigator?: { locks?: WebLocks }; indexedDB?: unknown };
-  const locks = g.navigator?.locks;
+  const locks = (globalThis as { navigator?: { locks?: WebLocks } }).navigator?.locks;
   if (typeof locks?.request !== 'function') {
-    // Browsers have IndexedDB, which the tabs of an origin share. Elsewhere this process is all there is to ask.
-    if (!g.indexedDB) return Promise.resolve(() => {});
+    // Outside browsers this process is all there is to ask.
+    if (!inBrowser()) return Promise.resolve(() => {});
     return Promise.reject(new Error('this browser has no Web Locks, which need a secure context (HTTPS or localhost)'));
   }
   return new Promise((resolve, reject) => {

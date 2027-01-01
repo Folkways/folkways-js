@@ -389,13 +389,29 @@ describe('ownership', () => {
     expect(text((await conn.next('publish')).msg.publish)).toBe(2);
   });
 
-  it('refuses in a browser without Web Locks, and says why', async () => {
+  it('leaves the copies alone in a browser without Web Locks, in a store of the app too', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     vi.stubGlobal('navigator', {});
-    vi.stubGlobal('indexedDB', {});
-    const c = client(offline(), diskStore());
-    const err = await failure(c.topic('chat/1').publish('message', 1));
-    expect(err).toMatchObject({ code: Code.StoreFailed });
-    expect((err.cause as Error).message).toMatch(/Web Locks/);
+    const store = diskStore();
+    const a = client(offline(), store);
+    a.topic('chat/1').publish('message', 'old').catch(() => {});
+    await until(() => saved(store).length === 1);
+    const disk = await crash(a, store);
+
+    // No IndexedDB here either: only the page itself tells that there can be other tabs.
+    vi.stubGlobal('document', {});
+    const ups = [new FakeStreamTransport(), new FakeStreamTransport()];
+    const tabs = ups.map((up) => client(up, disk));
+    const conns = await Promise.all(ups.map((up) => connected(up)));
+    for (const tab of tabs) {
+      const err = await failure(tab.topic('chat/1').publish('message', 'new'));
+      expect(err).toMatchObject({ code: Code.StoreFailed });
+      expect((err.cause as Error).message).toMatch(/Web Locks/);
+    }
+    await vi.advanceTimersByTimeAsync(30_000);
+    await settle();
+    expect(conns.map((conn) => conn.sent('publish').length)).toEqual([0, 0]);
+    expect(saved(disk)).toHaveLength(1);
   });
 
   it('gives the copies to another tab only after the last write of the one that closes', async () => {
@@ -517,6 +533,26 @@ describe('races while a publish is being saved', () => {
     expect(saved(store)).toHaveLength(1);
   });
 
+  it('sends it once, on the next connection, when this one is lost', async () => {
+    const { store, started, open } = slowStore();
+    const fake = new FakeStreamTransport();
+    const c = client(fake, store);
+    const conn = await connected(fake);
+    const sent = c.topic('chat/1').publish('message', 1);
+    await until(() => started.length === 1);
+    conn.drop();
+    const again = await connected(fake);
+    await settle();
+    expect(again.sent('publish')).toHaveLength(0);
+    open();
+    const f = await again.next('publish');
+    again.reply(f.corr, receipt(f.msg.publish, 1n));
+    await sent;
+    await settle();
+    expect([conn.sent('publish').length, again.sent('publish').length]).toEqual([0, 1]);
+    expect(saved(store)).toEqual([]);
+  });
+
   it('leaves nothing behind when it was aborted, also if the client closes at once', async () => {
     const { store, started, open } = slowStore();
     const c = client(offline(), store);
@@ -623,6 +659,60 @@ describe('resend()', () => {
     await expect(ok).resolves.toMatchObject({ level: 'committed' });
     await until(() => saved(store).length === 0);
     expect(c.unresolvedPublishes.getSnapshot()).toEqual([]);
+  });
+
+  it('sends it once when asked twice, also if the list changes and the connection is lost while it is saved', async () => {
+    const fake = new FakeStreamTransport();
+    const store = diskStore();
+    const c = client(fake, store);
+    const conn = await connected(fake);
+    const lost = ['chat/1', 'chat/2'].map((t) => failure(c.topic(t).publish('message', t)));
+    await Promise.all([conn.next('publish'), conn.next('publish')]);
+    conn.drop();
+    const second = await connected(fake);
+    for (let i = 0; i < 2; i++) {
+      const f = await second.next('publish');
+      second.reply(f.corr, uncertain(f.msg.publish));
+    }
+    await Promise.all(lost);
+    const [item, other] = c.unresolvedPublishes.getSnapshot();
+    await settle();
+
+    const { set } = store;
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    store.set = async (k, v) => {
+      await gate;
+      return set(k, v);
+    };
+    const sent = item!.resend();
+    expect(await failure(item!.resend())).toMatchObject({ code: Code.Aborted });
+    other!.discard();
+    expect(c.unresolvedPublishes.getSnapshot()).toEqual([item]);
+    second.drop();
+    const third = await connected(fake);
+    await settle();
+    expect(() => item!.discard()).toThrow();
+    expect(third.sent('publish')).toHaveLength(0);
+    open();
+    const g = await third.next('publish');
+    expect(text(g.msg.publish)).toBe('chat/1');
+    third.reply(g.corr, receipt(g.msg.publish, 1n));
+    await sent;
+    await settle();
+    expect(third.sent('publish')).toHaveLength(1);
+    expect(c.unresolvedPublishes.getSnapshot()).toEqual([]);
+    expect(saved(store)).toEqual([]);
+  });
+
+  it('takes no late receipt for one that was discarded', async () => {
+    const { store, c, conn, item } = await withUnresolved();
+    const f = conn.sent('publish')[0]!;
+    item.discard();
+    conn.reply(f.corr, receipt((f.msg as { publish: PublishBody }).publish, 1n));
+    await settle();
+    expect(c.unresolvedPublishes.getSnapshot()).toEqual([]);
+    expect(saved(store)).toEqual([]);
   });
 
   it('can be decided on again when it ends unresolved once more', async () => {
