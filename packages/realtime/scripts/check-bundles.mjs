@@ -16,8 +16,9 @@ const rawBytes = iife.byteLength;
 const gzipBytes = gzipSync(iife).byteLength;
 const baseRawBytes = 188_658;
 const baseGzipBytes = 47_225;
-const maxRawBytes = baseRawBytes + 9 * 1024;
-const maxGzipBytes = baseGzipBytes + 5 * 1024;
+// Of these, 22 KiB raw and 6 KiB gzip are for recoverable publishes and duplicate skipping.
+const maxRawBytes = baseRawBytes + 31 * 1024;
+const maxGzipBytes = baseGzipBytes + 11 * 1024;
 
 assert(rawBytes <= maxRawBytes, `IIFE raw size is ${rawBytes} bytes; expected at most ${maxRawBytes}`);
 assert(gzipBytes <= maxGzipBytes, `IIFE gzip size is ${gzipBytes} bytes; expected at most ${maxGzipBytes}`);

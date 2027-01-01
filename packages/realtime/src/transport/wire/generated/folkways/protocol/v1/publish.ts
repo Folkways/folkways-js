@@ -115,8 +115,18 @@ name(optionalEncoding?:any):string|Uint8Array|null {
   return offset ? this.bb!.__string(this.bb_pos + offset, optionalEncoding) : null;
 }
 
+producerId(obj?:Uuid128):Uuid128|null {
+  const offset = this.bb!.__offset(this.bb_pos, 30);
+  return offset ? (obj || new Uuid128()).__init(this.bb_pos + offset, this.bb!) : null;
+}
+
+producerSeq():bigint {
+  const offset = this.bb!.__offset(this.bb_pos, 32);
+  return offset ? this.bb!.readUint64(this.bb_pos + offset) : BigInt('0');
+}
+
 static startPublish(builder:flatbuffers.Builder) {
-  builder.startObject(13);
+  builder.startObject(15);
 }
 
 static addTopic(builder:flatbuffers.Builder, topicOffset:flatbuffers.Offset) {
@@ -193,6 +203,14 @@ static startHeadersVector(builder:flatbuffers.Builder, numElems:number) {
 
 static addName(builder:flatbuffers.Builder, nameOffset:flatbuffers.Offset) {
   builder.addFieldOffset(12, nameOffset, 0);
+}
+
+static addProducerId(builder:flatbuffers.Builder, producerIdOffset:flatbuffers.Offset) {
+  builder.addFieldStruct(13, producerIdOffset, 0);
+}
+
+static addProducerSeq(builder:flatbuffers.Builder, producerSeq:bigint) {
+  builder.addFieldInt64(14, producerSeq, BigInt('0'));
 }
 
 static endPublish(builder:flatbuffers.Builder):flatbuffers.Offset {

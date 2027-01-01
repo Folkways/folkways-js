@@ -1,4 +1,4 @@
-import { AckMode, type Engine, type Header, OnGap, type PubAck, type PublishBody, StartAt, type SubscribeSpec } from '../engine';
+import { AckMode, type AppliedEventsOptions, type Engine, type Header, type PublishContext, OnGap, type PubAck, type PublishBody, StartAt, type SubscribeSpec } from '../engine';
 import { Code } from '../shared/codes';
 import { type Cursor, parseCursor } from '../shared/cursor';
 import { RealtimeError } from '../shared/errors';
@@ -59,6 +59,17 @@ export function toSpec(opts: { from?: StartFrom; onGap?: SubscribeOptions['onGap
   return { start, cursor, lastN, onGap, snapshot: true, resume: true };
 }
 
+const DAY_MS = 86_400_000;
+
+function toApplied(o: SubscribeOptions['skipDuplicates'], topic: string): AppliedEventsOptions | undefined {
+  if (!o) return undefined;
+  const { name = 'default', maxAgeMs = DAY_MS, maxEntries = 10_000 } = o === true ? {} : o;
+  if (typeof name !== 'string' || name.length === 0) throw invalid('skipDuplicates.name must be a non-empty string', topic);
+  if (!(maxAgeMs >= DAY_MS)) throw invalid('skipDuplicates.maxAgeMs must be at least 24 hours', topic);
+  if (!Number.isInteger(maxEntries) || maxEntries < 1) throw invalid('skipDuplicates.maxEntries must be a positive integer', topic);
+  return { name, maxAgeMs, maxEntries };
+}
+
 export function toReceipt(topic: string, delivery: Delivery, ack: PubAck): PublishReceipt {
   const cursor = ack.cursor.seq > 0n ? ack.cursor : undefined;
   const uid = ack.uid ? format128(ack.uid) : undefined;
@@ -117,6 +128,7 @@ export class Topic<E extends EventMap = EventMap, S extends keyof E & string = n
    * the idempotency key; deduplication is bounded by the node's retained
    * idempotency window. Signals are fire-and-forget: dropped while not
    * connected, and the promise resolves once written (or dropped).
+   * With `outbox.recoverable`, see there when a stream publish settles.
    */
   publish<K extends S>(event: K, data: E[K], opts?: PublishOptions): Promise<void>;
   publish<K extends keyof E & string>(event: K, data: E[K], opts: PublishOptions & { delivery: 'signal' }): Promise<void>;
@@ -137,12 +149,16 @@ export class Topic<E extends EventMap = EventMap, S extends keyof E & string = n
       );
     }
     const view = this.views.get(this.name);
-    if (delivery === 'kv' || !view?.hasMessages) return this.send(body, delivery, opts.signal);
+    // A key the app gives may have been used by an attempt this client knows nothing about.
+    let fresh = opts.idempotencyKey === undefined;
+    if (delivery === 'kv' || !view?.hasMessages) return this.send(body, delivery, { signal: opts.signal, fresh });
     const generation = view.generation;
     // Only an explicitly owned message view shows optimistic sends.
     const localId = `local:${format128(body.idempotencyKey!)}`;
-    const attempt = (): Promise<PublishReceipt> =>
-      this.send(body, delivery, opts.signal).then(
+    const attempt = (): Promise<PublishReceipt> => {
+      const ctx = { signal: opts.signal, fresh };
+      fresh = false;
+      return this.send(body, delivery, ctx).then(
         (r) => {
           if (view.generation === generation) view.acked(localId, r);
           return r;
@@ -152,6 +168,7 @@ export class Topic<E extends EventMap = EventMap, S extends keyof E & string = n
           throw err;
         },
       );
+    };
     const accepted = view.addPending(localId, this.pendingMessage(event, data, body, localId), async () => {
       if (view.generation !== generation) throw new RealtimeError(Code.Aborted, { topic: this.name, message: 'view lease ended', local: true });
       if (!view.retrying(localId)) throw new RealtimeError(Code.Aborted, { topic: this.name, message: 'retry no longer available', local: true });
@@ -179,12 +196,12 @@ export class Topic<E extends EventMap = EventMap, S extends keyof E & string = n
       this.engine,
       toSpec(opts, this.name),
       handler,
-      { types: opts?.types?.map(deliveryCode), events: opts?.events },
+      { types: opts?.types?.map(deliveryCode), events: opts?.events, skipDuplicates: toApplied(opts?.skipDuplicates, this.name) },
     );
   }
 
-  private send(body: PublishBody, delivery: Delivery, signal?: AbortSignal): Promise<PublishReceipt> {
-    return this.engine.publish(this.name, body, true, signal).then((ack) => {
+  private send(body: PublishBody, delivery: Delivery, ctx: PublishContext): Promise<PublishReceipt> {
+    return this.engine.publish(this.name, body, true, ctx).then((ack) => {
       if (!ack) throw new RealtimeError(Code.Internal, { message: 'publish settled without a receipt', topic: this.name, local: true });
       return toReceipt(this.name, delivery, ack);
     });

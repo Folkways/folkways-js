@@ -46,7 +46,15 @@ export function indexedDbStore(name = 'folkways', impl?: IndexedDbImpl): Store {
       return typeof v === 'string' ? v : undefined;
     },
     async set(key, value) {
-      await promisify((await tx('readwrite')).put(value, key));
+      const store = await tx('readwrite');
+      // A write over the quota can fail as late as the commit, after the request itself succeeded.
+      const committed = new Promise<void>((resolve, reject) => {
+        const t = store.transaction;
+        t.oncomplete = () => resolve();
+        t.onabort = () => reject(t.error ?? new Error('IndexedDB transaction aborted'));
+      });
+      store.put(value, key);
+      await committed;
     },
     async delete(key) {
       await promisify((await tx('readwrite')).delete(key));

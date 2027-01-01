@@ -2,8 +2,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
-import { afterAll, describe, expect, it } from 'vitest';
+import { IDBFactory, IDBKeyRange, IDBObjectStore } from 'fake-indexeddb';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import { type Store, memoryStore } from '../engine';
 import { asyncStorageStore } from './async-storage';
@@ -80,6 +80,20 @@ describe('adapters', () => {
     dirs.push(d);
     await fileStore(d).set('fw/s/u/o/1-k', 'kept');
     expect(await fileStore(d).get('fw/s/u/o/1-k')).toBe('kept');
+  });
+
+  it('reports an IndexedDB write that fails at the commit', async () => {
+    const s = indexedDbStore('quota', { indexedDB: new IDBFactory(), IDBKeyRange });
+    await s.set('fw/x', '1');
+    const { put } = IDBObjectStore.prototype;
+    const full = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+      const req = put.call(this, value, key);
+      req.addEventListener('success', () => this.transaction.abort());
+      return req;
+    });
+    await expect(s.set('fw/x', '2')).rejects.toThrow();
+    full.mockRestore();
+    expect(await s.get('fw/x')).toBe('1');
   });
 
   it('explains when IndexedDB is missing', () => {

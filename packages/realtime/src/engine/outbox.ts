@@ -24,18 +24,27 @@ function fromBase64(s: string): Uint8Array {
   return out;
 }
 
-function encodeBody(body: PublishBody): Record<string, unknown> {
-  const { payload, idempotencyKey, topic, ...rest } = body;
-  return { ...rest, topic: 'name' in topic ? topic.name : undefined, payload: toBase64(payload), idempotencyKey: idempotencyKey ? format128(idempotencyKey) : undefined };
+export function encodeBody(body: PublishBody): Record<string, unknown> {
+  const { payload, idempotencyKey, topic, producerId, producerSeq, ...rest } = body;
+  return {
+    ...rest,
+    topic: 'name' in topic ? topic.name : undefined,
+    payload: toBase64(payload),
+    idempotencyKey: idempotencyKey ? format128(idempotencyKey) : undefined,
+    producerId: producerId ? format128(producerId) : undefined,
+    producerSeq: producerSeq?.toString(),
+  };
 }
 
-function decodeBody(o: Record<string, unknown>): PublishBody {
-  const { payload, idempotencyKey, topic, ...rest } = o as Record<string, never>;
+export function decodeBody(o: Record<string, unknown>): PublishBody {
+  const { payload, idempotencyKey, topic, producerId, producerSeq, ...rest } = o as Record<string, never>;
   return {
     ...(rest as object),
     topic: { name: topic as string },
     payload: fromBase64(payload as string),
     idempotencyKey: idempotencyKey ? parse128(idempotencyKey) : undefined,
+    producerId: producerId ? parse128(producerId) : undefined,
+    producerSeq: producerSeq ? BigInt(producerSeq) : undefined,
   } as PublishBody;
 }
 

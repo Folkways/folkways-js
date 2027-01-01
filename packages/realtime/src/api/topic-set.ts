@@ -111,6 +111,7 @@ export class SetSubscription<M = unknown> extends Emitter<SetSubscriptionEvents<
       onGap: this.opts.onGap,
       types: this.opts.types,
       events: this.opts.events,
+      skipDuplicates: this.opts.skipDuplicates,
     });
     this.subs.set(name, sub as unknown as Subscription);
     sub.on('message', (m) => {

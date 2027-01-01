@@ -32,6 +32,7 @@ export { PollEnd } from './v1/poll-end.js';
 export { Pong } from './v1/pong.js';
 export { PubAck } from './v1/pub-ack.js';
 export { Publish } from './v1/publish.js';
+export { PublishOutcome } from './v1/publish-outcome.js';
 export { Reauth } from './v1/reauth.js';
 export { ServerBody } from './v1/server-body.js';
 export { ServerFrame } from './v1/server-frame.js';

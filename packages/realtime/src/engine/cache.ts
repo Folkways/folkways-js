@@ -41,6 +41,7 @@ export function encodeEvent(e: WireEvent): Json {
     expiresAtMs: e.expiresAtMs?.toString(),
     payload: toBase64(e.payload),
     uid: e.uid ? format128(e.uid) : undefined,
+    idempotencyKey: e.idempotencyKey ? format128(e.idempotencyKey) : undefined,
   };
 }
 
@@ -54,6 +55,7 @@ export function decodeEvent(o: Json): WireEvent {
     expiresAtMs: o.expiresAtMs == null ? undefined : BigInt(o.expiresAtMs as string),
     payload: fromBase64(o.payload as string),
     uid: o.uid ? parse128(o.uid as string) : undefined,
+    idempotencyKey: o.idempotencyKey ? parse128(o.idempotencyKey as string) : undefined,
   } as WireEvent;
 }
 

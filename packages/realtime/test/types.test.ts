@@ -1,8 +1,8 @@
 import { describe, expectTypeOf, it } from 'vitest';
 import { WebSocket as NodeWebSocket } from 'ws';
 
-import { Folkways, defineTopic } from '../src';
-import type { Message, MessageOf, PublishReceipt, Realtime, RealtimeOptions, Topic, WebSocketConstructor } from '../src';
+import { Folkways, defineTopic, memoryStore } from '../src';
+import type { Message, MessageOf, PublishReceipt, Realtime, RealtimeOptions, Topic, UnresolvedPublish, WebSocketConstructor } from '../src';
 
 type Chat = { message: { text: string }; typing: { on: boolean }; read: { upTo: string } };
 
@@ -45,7 +45,23 @@ async function webSocketImplementations(): Promise<void> {
   expectTypeOf(globalThis.WebSocket).toExtend<WebSocketConstructor>();
 }
 
+async function recoverablePublishes(client: Realtime): Promise<void> {
+  const options: RealtimeOptions = { url: 'https://realtime.example.com', store: memoryStore(), outbox: { recoverable: true } };
+  expectTypeOf(options.outbox).toEqualTypeOf<{ maxAgeMs?: number; recoverable?: boolean } | undefined>();
+  const [p] = client.unresolvedPublishes.getSnapshot();
+  expectTypeOf(p!).toEqualTypeOf<UnresolvedPublish>();
+  expectTypeOf(p!.resend()).toEqualTypeOf<Promise<PublishReceipt>>();
+  client.topic('chat/1').subscribe((m) => void expectTypeOf(m.logicalId).toEqualTypeOf<string | undefined>(), { skipDuplicates: true });
+  client.topic('chat/1').subscribe({ skipDuplicates: { name: 'ledger', maxEntries: 500 } });
+  // @ts-expect-error: a name is a string
+  client.topic('chat/1').subscribe({ skipDuplicates: { name: 1 } });
+}
+
 describe('public types', () => {
+  it('cover recoverable publishes (checked at compile time)', () => {
+    expectTypeOf(recoverablePublishes).toBeFunction();
+  });
+
   it('narrow data by event name (checked at compile time)', () => {
     expectTypeOf(narrowsByEventName).toBeFunction();
     expectTypeOf(definedTopicsType).toBeFunction();

@@ -16,7 +16,7 @@ import {
 } from '../transport';
 import { Backoff, PollPacer, sleep } from './backoff';
 import { packetize } from './packets';
-import { type OutboundPublish, opError } from './publish-queue';
+import { type OutboundPublish, opError, wireBody } from './publish-queue';
 import type { CloseInfo, Session, SessionHost, SessionInfo } from './session';
 import type { TopicEntry } from './subscriptions';
 import { peekJwt } from './token';
@@ -172,7 +172,7 @@ export class PollSession implements Session {
         const frames: ClientFrame[] = batch.map((p) => {
           const corr = this.corr();
           byCorr.set(corr, p);
-          return { corr, msg: { type: 'publish', publish: p.body } };
+          return { corr, msg: { type: 'publish', publish: wireBody(p) } };
         });
         const { packets, oversize } = packetize(frames, this.limits);
         for (const f of oversize) {

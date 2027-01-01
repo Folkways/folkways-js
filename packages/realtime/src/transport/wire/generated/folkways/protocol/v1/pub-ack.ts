@@ -5,6 +5,7 @@
 import * as flatbuffers from 'flatbuffers';
 
 import { AckMode } from '../../../folkways/protocol/v1/ack-mode.js';
+import { PublishOutcome } from '../../../folkways/protocol/v1/publish-outcome.js';
 import { Uuid128 } from '../../../folkways/protocol/v1/uuid128.js';
 
 
@@ -61,8 +62,18 @@ uid(obj?:Uuid128):Uuid128|null {
   return offset ? (obj || new Uuid128()).__init(this.bb_pos + offset, this.bb!) : null;
 }
 
+outcome():PublishOutcome {
+  const offset = this.bb!.__offset(this.bb_pos, 18);
+  return offset ? this.bb!.readUint8(this.bb_pos + offset) : PublishOutcome.Unspecified;
+}
+
+producerSeq():bigint {
+  const offset = this.bb!.__offset(this.bb_pos, 20);
+  return offset ? this.bb!.readUint64(this.bb_pos + offset) : BigInt('0');
+}
+
 static startPubAck(builder:flatbuffers.Builder) {
-  builder.startObject(7);
+  builder.startObject(9);
 }
 
 static addTopicId(builder:flatbuffers.Builder, topicId:bigint) {
@@ -91,6 +102,14 @@ static addServerTsMs(builder:flatbuffers.Builder, serverTsMs:bigint) {
 
 static addUid(builder:flatbuffers.Builder, uidOffset:flatbuffers.Offset) {
   builder.addFieldStruct(6, uidOffset, 0);
+}
+
+static addOutcome(builder:flatbuffers.Builder, outcome:PublishOutcome) {
+  builder.addFieldInt8(7, outcome, PublishOutcome.Unspecified);
+}
+
+static addProducerSeq(builder:flatbuffers.Builder, producerSeq:bigint) {
+  builder.addFieldInt64(8, producerSeq, BigInt('0'));
 }
 
 static endPubAck(builder:flatbuffers.Builder):flatbuffers.Offset {

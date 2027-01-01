@@ -1,4 +1,4 @@
-import { type Engine, type StoredValue, DeliveryClass } from '../engine';
+import { type Engine, type StoredValue, DeliveryClass, SHARED_KEY_WINDOW_MS } from '../engine';
 import { Code } from '../shared/codes';
 import { RealtimeError } from '../shared/errors';
 import { signalNow } from '../shared/signal-clock';
@@ -60,6 +60,10 @@ export class ValuesView implements ReadonlyMap<string, Message>, TopicView<Reado
   }
   [Symbol.iterator](): MapIterator<[string, Message]> { return this.entries(); }
 }
+
+/** The same event under another cursor: its publisher retried after the node lost track of it. */
+const storedAgain = (e: Entry, m: Message): boolean =>
+  m.logicalId !== undefined && e.logicalId === m.logicalId && Math.abs(e.serverTime - m.serverTime) < SHARED_KEY_WINDOW_MS;
 
 type ValueSlot = { live: Live<ReadonlyMap<string, Message>>; refs: number; event?: string };
 type LeaseDisposer = () => void;
@@ -209,7 +213,7 @@ export class TopicViews {
       }
       return;
     }
-    const mine = this.list.findIndex((e) => e.ackedId === m.id || (m.uid !== undefined && e.uid === m.uid));
+    const mine = this.list.findIndex((e) => e.ackedId === m.id || (m.uid !== undefined && e.uid === m.uid) || storedAgain(e, m));
     const entry: Entry = { ...m, status: 'sent' };
     const next = [...this.list];
     if (mine >= 0) next[mine] = entry;

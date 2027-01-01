@@ -17,7 +17,7 @@ import {
 } from '../transport';
 import { Backoff, sleep } from './backoff';
 import { packetize } from './packets';
-import { type OutboundPublish, opError } from './publish-queue';
+import { type OutboundPublish, opError, wireBody } from './publish-queue';
 import type { CloseInfo, Session, SessionHost, SessionInfo } from './session';
 import type { SessionResume } from './session-resume';
 import type { InboundLimits, TopicEntry } from './subscriptions';
@@ -50,6 +50,9 @@ interface QueuedFrame {
   tooLarge?: () => void;
 }
 
+/** Welcome feature: the node accepts `producer_id` and `producer_seq` on publishes. */
+const PRODUCER_SEQ_FEATURE = 'producer-seq';
+
 /**
  * The WebSocket protocol driver: `Hello`/`Welcome`, heartbeats, token
  * refresh, subscribe/unsubscribe and publish over one stream connection.
@@ -62,6 +65,8 @@ export class SocketSession implements Session {
   private resolveClosed!: (info: CloseInfo) => void;
   private conn?: StreamConnection;
   private opened = false;
+  /** The node tells retries apart by their producer sequence. */
+  private classifies = false;
   private ended = false;
   private readonly endController = new AbortController();
   private nextCorr = 1n;
@@ -165,6 +170,7 @@ export class SocketSession implements Session {
         throw new RealtimeError(closed.code, { message: closed.reason, retryAfterMs: closed.retryAfterMs, local: closed.local });
       }
       this.limits = w.limits;
+      this.classifies = w.features.includes(PRODUCER_SEQ_FEATURE);
       this.opened = true;
       if (this.host.tokens.current === token) this.host.tokens.setExpiry(w.expiresAtMs);
       this.startTimers();
@@ -242,7 +248,7 @@ export class SocketSession implements Session {
       const corr = this.corr();
       if (p.wantsAck) this.pending.set(corr, { kind: 'publish', p });
       this.enqueue({
-        frame: { corr, msg: { type: 'publish', publish: p.body } },
+        frame: { corr, msg: { type: 'publish', publish: wireBody(p, this.classifies) } },
         written: () => this.host.publishes.written(p),
         tooLarge: () => {
           this.pending.delete(corr);

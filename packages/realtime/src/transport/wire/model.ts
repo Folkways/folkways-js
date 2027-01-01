@@ -12,9 +12,10 @@ import { DeliveryClass } from './generated/folkways/protocol/v1/delivery-class.j
 import { FlowAction } from './generated/folkways/protocol/v1/flow-action.js';
 import { GapReason } from './generated/folkways/protocol/v1/gap-reason.js';
 import { OnGap } from './generated/folkways/protocol/v1/on-gap.js';
+import { PublishOutcome } from './generated/folkways/protocol/v1/publish-outcome.js';
 import { StartAt } from './generated/folkways/protocol/v1/start-at.js';
 
-export { AckMode, ContentType, DeliveryClass, FlowAction, GapReason, OnGap, StartAt };
+export { AckMode, ContentType, DeliveryClass, FlowAction, GapReason, OnGap, PublishOutcome, StartAt };
 
 /** Minor protocol revision this SDK speaks. */
 export const PROTO_MINOR = 0;
@@ -126,6 +127,10 @@ export interface WireEvent {
   readonly version?: bigint;
   /** Absolute signal expiry in Unix ms; max u64 means no expiry, absent/zero means unknown. */
   readonly expiresAtMs?: bigint;
+  /** The publish's idempotency key: the event's logical id within its topic and publisher. Absent from older nodes. */
+  readonly idempotencyKey?: Uuid128;
+  /** The key counts whoever published the event, for 10 minutes. */
+  readonly idempotencyShared?: boolean;
 }
 
 /** A right granted by the node: `ops` on the topics `topic` (a pattern) matches. */
@@ -162,6 +167,9 @@ export interface PublishBody {
   readonly headers?: readonly Header[];
   /** Event name; ignored by nodes before it. */
   readonly name?: string;
+  /** The publishing instance and its counter, by which the node classifies a retry. Both or neither; needs `idempotencyKey`. */
+  readonly producerId?: Uuid128;
+  readonly producerSeq?: bigint;
 }
 
 export interface SubscribeBody {
@@ -241,6 +249,10 @@ export interface PubAck {
   readonly serverTsMs: number;
   /** The event's stable id; absent from older nodes. */
   readonly uid?: Uuid128;
+  /** What the node could prove about a retry; absent unless the publish carried a producer sequence. */
+  readonly outcome?: PublishOutcome;
+  /** The publish's producer sequence, when the node classified it by that. */
+  readonly producerSeq?: bigint;
 }
 
 export interface SubAck {

@@ -1,4 +1,4 @@
-import { ContentType, DeliveryClass, type DeliveredEvent, GapReason } from '../engine';
+import { ContentType, DeliveryClass, type DeliveredEvent, GapReason, logicalIdOf } from '../engine';
 import { Code } from '../shared/codes';
 import { type Cursor, formatCursor } from '../shared/cursor';
 import { RealtimeError } from '../shared/errors';
@@ -155,6 +155,7 @@ export function toMessage<T = unknown, E extends string = string>(d: DeliveredEv
     publisher: e.publisher,
     data: (e.tombstone ? undefined : decodePayload(e.contentType, e.payload)) as T,
     uid,
+    logicalId: delivery === 'stream' ? logicalIdOf(e) : undefined,
     cursor,
     id: eventId(cursor, uid, `${delivery}/${name}/${key ?? ''}/${e.serverTsMs}`),
     key,

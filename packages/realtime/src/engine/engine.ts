@@ -3,6 +3,8 @@ import { Emitter } from '../shared/emitter';
 import { RealtimeError, localError } from '../shared/errors';
 import type { Logger } from '../shared/logger';
 import {
+  AckMode,
+  DeliveryClass,
   type FetchLike,
   type Limits,
   type PubAck,
@@ -19,6 +21,8 @@ import {
 import { Backoff, sleep } from './backoff';
 import { type CacheLimits, MessageCache } from './cache';
 import { Outbox } from './outbox';
+import { ownerLocks } from './owner-locks';
+import { RecoverableOutbox, type SavedPublish } from './recoverable';
 import { type Store, type StoreCipher, ScopedStore, scopePrefix } from './store';
 import { PollSession, httpReachable } from './poll-session';
 import { type FlowState, PublishQueue } from './publish-queue';
@@ -83,6 +87,8 @@ export interface EngineConfig {
   store: Store;
   /** Outbox entries older than this are never resent (the node's idempotency window). */
   outboxMaxAgeMs: number;
+  /** Stream publishes are saved first and kept until their outcome is known. Needs a persistent store. */
+  recoverable?: boolean;
   /** Encrypts payloads written to a persistent store. */
   cipher?: StoreCipher;
   /** Recent messages and values kept in a persistent store, or false. */
@@ -123,9 +129,20 @@ export type EngineEvents = {
   viewReset: (closed: boolean) => void;
   /** A publish restored from the outbox after a reload settled (`error` set when it failed or was too old). */
   outboxSettled: (topic: string, error?: RealtimeError) => void;
+  /** `savedPublishes.unresolved` changed. */
+  unresolvedChanged: () => void;
   /** `updateToken()` switched identity: the old identity's local data must go. */
   identityChanged: (previous: string | undefined, next: string | undefined) => void;
 };
+
+/** What the API layer knows about a publish beyond its body. */
+export interface PublishContext {
+  signal?: AbortSignal;
+  /** The idempotency key is new: no attempt used it yet. */
+  fresh?: boolean;
+  /** A recoverable publish is in the store. */
+  onSaved?: () => void;
+}
 
 interface Decision {
   fatal?: RealtimeError;
@@ -142,6 +159,8 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
   /** Shared client-wide budget for public async iterators. */
   readonly iteratorBudget: import('../api/inbox').IteratorBudget = { bytes: 0, count: 0, owners: new Set() };
   readonly publishes: PublishQueue;
+  /** Recoverable publishes, when turned on. */
+  readonly saved?: RecoverableOutbox;
   readonly tokens: TokenManager;
   /** The local store, under the current segment/identity scope. */
   readonly store: ScopedStore;
@@ -174,8 +193,10 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
   /** A revoked session requires an explicit token update before restarting. */
   private revocationBlocked = false;
   private clockOffset = 0;
+  private clockMeasured = false;
   private bestRtt = Number.POSITIVE_INFINITY;
   private everConnected = false;
+  private clearedPrefix?: string;
   private readonly resume: SessionResume;
   private readonly removeWakeListeners: () => void;
 
@@ -186,7 +207,17 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.tokens = new TokenManager(cfg.token);
     this.resume = new SessionResume(cfg.sessionResume, () => this.serverNow());
     this.store = new ScopedStore(cfg.store, cfg.logger);
-    if (this.tokens.current) this.scopeFromToken(this.tokens.current);
+    if (cfg.recoverable) {
+      this.saved = new RecoverableOutbox(cfg.store, {
+        maxAgeMs: cfg.outboxMaxAgeMs,
+        cipher: cfg.cipher,
+        logger: cfg.logger,
+        locks: ownerLocks,
+        clockOffset: () => (this.clockMeasured ? this.clockOffset : undefined),
+        adopt: (items) => this.publishes.restoreSaved(items),
+        changed: () => this.emit('unresolvedChanged'),
+      });
+    }
     this.ws = cfg.streamTransport ?? new WebSocketTransport(cfg.webSocket, cfg.tlsSessionReuse);
     this.http = cfg.requestTransport ?? new HttpTransport(cfg.fetch);
     this.registry = new SubscriptionRegistry({
@@ -205,6 +236,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
       {
         canSend: () => !this.changingIdentity && this.stateValue === 'connected' && !!this.session,
         send: (items) => this.session?.sendPublishes(items),
+        limits: () => this.limits,
         refusal: () => {
           if (this.changingIdentity) return localError(Code.IdentityChanged, 'identity changing');
           if (this.stateValue === 'failed') return this.fatalError;
@@ -220,9 +252,12 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
         retries: cfg.publishRetries,
         logger: cfg.logger,
         outbox: new Outbox(this.store, cfg.outboxMaxAgeMs, cfg.logger, cfg.cipher),
+        saved: this.saved,
+        onSavedSettled: (topic) => this.emit('outboxSettled', topic),
         onFlow: (state, retryAfterMs) => this.emit('flow', state, retryAfterMs),
       },
     );
+    if (this.tokens.current) this.scopeFromToken(this.tokens.current);
     this.selector = new TransportSelector(
       cfg.transports,
       (k) => (k === 'websocket' ? !!cfg.endpoints.websocket && this.ws.available() : !!cfg.endpoints.http && this.http.available()),
@@ -322,9 +357,10 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
   async close(opts: { clear?: boolean } = {}): Promise<void> {
     if (this.closedForGood) {
       await this.loop;
-      if (opts.clear) await this.store.wipe();
+      if (opts.clear) await this.wipe();
       return;
     }
+    const savedPrefix = this.saved?.prefix;
     this.stopped = true;
     this.closedForGood = true;
     this.resume.clear();
@@ -337,6 +373,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     this.wakeController.abort();
     this.removeWakeListeners();
     this.publishes.close(err);
+    const saved = this.saved?.close(err);
     this.registry.close(err);
     this.emit('viewReset', true);
     this.setState('closed');
@@ -344,12 +381,19 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     if (this.store.prefix !== undefined) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await Promise.race([this.registry.flushCache(), new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_000); })]);
+        await Promise.race([Promise.all([this.registry.flushCache(), saved]), new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_000); })]);
       } finally { clearTimeout(timer); }
     }
     this.registry.resetCache();
-    if (opts.clear) await this.store.wipe();
+    this.clearedPrefix = savedPrefix;
+    if (opts.clear) await this.wipe();
     await this.loop;
+  }
+
+  /** Wipes this identity's local data, its saved publishes included. */
+  private async wipe(): Promise<void> {
+    await this.store.wipe();
+    if (this.clearedPrefix !== this.store.prefix) await this.store.wipe(this.clearedPrefix);
   }
 
   /**
@@ -398,6 +442,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
             capabilities: claims.cap ?? info.capabilities,
           };
           this.emit('sessionUpdated', this.sessionInfo);
+          if (info.anonymous && claims.sub) this.saved?.setScope(scopePrefix(info.segmentId ?? claims.seg, claims.sub, false));
         }
         this.emit('tokenRefreshed', claims.exp);
       }
@@ -408,7 +453,8 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     const err = localError(Code.IdentityChanged, 'the token is for another identity');
     this.changingIdentity = true;
     try {
-      this.publishes.rejectAll(err);
+      this.publishes.letGo(err);
+      this.saved?.setScope(undefined);
       this.registry.close(err);
       this.registry.resetCache();
       this.restoredScopes.clear();
@@ -416,7 +462,8 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
       // One user never sees another's cache on a shared device.
       const old = this.store.prefix;
       this.store.unsetScope();
-      await this.store.wipe(old);
+      // What they published and is still unsent is not a cache: it waits, saved, for their return.
+      await (this.saved ? this.store.wipeExceptSaved(old) : this.store.wipe(old));
       if (this.closedForGood) throw localError(Code.ClientClosed, 'client closed');
       this.scopeFromToken(token);
       const active = this.session ?? this.opening;
@@ -467,13 +514,18 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
   /** The scope from a token's claims, when it can be read. */
   private scopeFromToken(token: string): void {
     const c = peekJwt(token);
-    if (c.seg) this.store.setScope(scopePrefix(c.seg, c.sub, c.kind === 'anonymous' || !c.sub));
+    if (c.seg) this.setScope(scopePrefix(c.seg, c.sub, c.kind === 'anonymous' || !c.sub));
   }
 
   /** The scope from what the node confirmed (wins over the token). */
   private scopeFromInfo(info: SessionInfo): void {
     if (!info.segmentId && this.store.prefix !== undefined) return;
-    this.store.setScope(scopePrefix(info.segmentId, info.identity, info.anonymous));
+    this.setScope(scopePrefix(info.segmentId, info.identity, info.anonymous));
+  }
+
+  private setScope(prefix: string): void {
+    this.store.setScope(prefix);
+    this.saved?.setScope(prefix);
   }
 
   /** Fails the connection with `err` (a check made by layer 1, such as a segment assertion). */
@@ -483,7 +535,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
 
   // ------------------------------------------------------- layer 1 API
 
-  publish(topic: string, body: PublishBody, wantsAck: boolean, signal?: AbortSignal): Promise<PubAck | undefined> {
+  publish(topic: string, body: PublishBody, wantsAck: boolean, ctx: PublishContext = {}): Promise<PubAck | undefined> {
     const limits = this.limits;
     if (body.payload.length > limits.maxPayloadBytes) {
       return Promise.reject(
@@ -499,7 +551,11 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
         new RealtimeError(Code.InvalidArgument, { message: `more than ${limits.maxHeaders} headers`, topic, local: true }),
       );
     }
-    return this.publishes.submit(topic, body, wantsAck, signal);
+    if (this.saved && body.delivery === DeliveryClass.Durable) {
+      // Committed: the copy may go once the event is on the node's disk. A node that cannot say so answers Accepted.
+      return this.publishes.submitRecoverable(topic, { ...body, ack: AckMode.Committed }, { ...ctx, fresh: ctx.fresh ?? false });
+    }
+    return this.publishes.submit(topic, body, wantsAck, ctx.signal);
   }
 
   subscribe(topic: string, spec: SubscribeSpec, listener: TopicListener): TopicEntry {
@@ -528,6 +584,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     if (!(serverMs > 0)) return;
     // The lowest-latency sample bounds the error best.
     if (rttMs <= this.bestRtt) {
+      this.clockMeasured = true;
       this.bestRtt = rttMs;
       this.clockOffset = Math.round(serverMs - localMs);
     }
