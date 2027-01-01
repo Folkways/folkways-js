@@ -103,8 +103,21 @@ export interface RealtimeOptions {
    * kept per segment and identity.
    */
   store?: Store;
-  /** Outbox tuning. `maxAgeMs` (default 600 000, the node's idempotency window): older entries fail instead of being resent. */
-  outbox?: { maxAgeMs?: number };
+  /**
+   * Outbox tuning. `maxAgeMs` (default 600 000, the node's idempotency window): older entries fail instead of being resent.
+   *
+   * `recoverable: true` makes every `stream` publish recoverable; it needs a
+   * persistent `store` and a signed-in identity. A publish is then saved
+   * before it is sent, and fails with `StoreFailed`, unsent, if it can't be,
+   * or if the browser can't tell which tab owns the copies (it needs Web
+   * Locks: HTTPS or localhost). The copy stays until the node confirms a
+   * `committed` event, and is sent again after a reload, before anything new.
+   * A node that only answers `accepted` is asked again, under the same key,
+   * if it may have crashed before it wrote the event. `publishTimeoutMs` and `publishRetries` don't end it: the promise
+   * settles when the outcome is known or `maxAgeMs` is over. What can't be
+   * settled safely is kept in `client.unresolvedPublishes` for the app.
+   */
+  outbox?: { maxAgeMs?: number; recoverable?: boolean };
   /** Encrypts payloads written to a persistent store. */
   cipher?: StoreCipher;
   /**
@@ -126,6 +139,9 @@ export interface RealtimeOptions {
   /** Advanced: replace the transports (tests, custom runtimes). */
   transportOverrides?: { stream?: StreamTransport; request?: RequestTransport };
 }
+
+/** How long the node recognises a repeated idempotency key. */
+const IDEMPOTENCY_WINDOW_MS = 600_000;
 
 export interface ResolvedOptions {
   engine: EngineConfig;
@@ -214,6 +230,12 @@ export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
         };
   const signalTtlMs = positive(o.signalTtlMs, 5_000, 'signalTtlMs');
   if (!Number.isFinite(signalTtlMs)) throw invalid('signalTtlMs must be finite');
+  const recoverable = o.outbox?.recoverable ?? false;
+  if (recoverable && !o.store?.persistent) throw invalid('outbox.recoverable needs a persistent options.store');
+  const outboxMaxAgeMs = positive(o.outbox?.maxAgeMs, IDEMPOTENCY_WINDOW_MS, 'outbox.maxAgeMs');
+  if (recoverable && (outboxMaxAgeMs > IDEMPOTENCY_WINDOW_MS || outboxMaxAgeMs === 0)) {
+    throw invalid(`with outbox.recoverable, outbox.maxAgeMs must be between 1 and ${IDEMPOTENCY_WINDOW_MS}, the node's idempotency window`);
+  }
   const engine: EngineConfig = {
     endpoints,
     token,
@@ -247,7 +269,8 @@ export function resolveOptions(o: RealtimeOptions): ResolvedOptions {
       stateBytes: budget(o.inbound?.stateBytes, 32 * 1024 * 1024, 'inbound.stateBytes'),
     },
     store: o.store ?? memoryStore(),
-    outboxMaxAgeMs: positive(o.outbox?.maxAgeMs, 600_000, 'outbox.maxAgeMs'),
+    outboxMaxAgeMs,
+    recoverable,
     cipher: o.cipher,
     cache:
       o.cache === false

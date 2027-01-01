@@ -44,6 +44,14 @@ jobs:
           node scripts/report-browser-size.mjs "$base_dir/packages/realtime/dist" packages/realtime/dist | tee -a "$GITHUB_STEP_SUMMARY"
       - run: pnpm lint
       - run: pnpm test
+      - name: Recoverable publishes in Chrome
+        env:
+          FOLKWAYS_BROWSER: chrome
+        run: FOLKWAYS_WEBDRIVER="$CHROMEWEBDRIVER/chromedriver" pnpm --filter @folkwaysio/realtime test:browser
+      - name: Recoverable publishes in Firefox
+        env:
+          FOLKWAYS_BROWSER: firefox
+        run: FOLKWAYS_WEBDRIVER="$GECKOWEBDRIVER/geckodriver" pnpm --filter @folkwaysio/realtime test:browser
       - name: Type-check README examples
         run: node scripts/check-readme.mjs
       - name: Inspect and smoke-test the release package

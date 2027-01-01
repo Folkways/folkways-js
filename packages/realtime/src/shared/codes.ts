@@ -54,6 +54,10 @@ export const Code = {
   SegmentMismatch: 1005,
   /** `updateToken()` switched to another identity: subscriptions ended. */
   IdentityChanged: 1006,
+  /** A recoverable publish could not be saved locally, so it was not sent. */
+  StoreFailed: 1007,
+  /** A recoverable publish may or may not have been stored; sending it again could publish it twice. */
+  OutcomeUnknown: 1008,
 } as const;
 
 export type CodeName = keyof typeof Code;
@@ -122,6 +126,8 @@ const TABLE: ReadonlyMap<number, CodeInfo> = new Map<number, CodeInfo>([
   [Code.NotConnected, info('NotConnected', 0, 'backoff', false)],
   [Code.SegmentMismatch, info('SegmentMismatch', 0, 'never', false)],
   [Code.IdentityChanged, info('IdentityChanged', 0, 'never', false)],
+  [Code.StoreFailed, info('StoreFailed', 0, 'never', false)],
+  [Code.OutcomeUnknown, info('OutcomeUnknown', 0, 'never', false)],
 ]);
 
 /** Every protocol wire code (excludes SDK-local codes). */

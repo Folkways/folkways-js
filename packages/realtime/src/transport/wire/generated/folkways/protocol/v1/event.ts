@@ -129,8 +129,18 @@ expiresAtMs():bigint {
   return offset ? this.bb!.readUint64(this.bb_pos + offset) : BigInt('0');
 }
 
+idempotencyKey(obj?:Uuid128):Uuid128|null {
+  const offset = this.bb!.__offset(this.bb_pos, 36);
+  return offset ? (obj || new Uuid128()).__init(this.bb_pos + offset, this.bb!) : null;
+}
+
+idempotencyShared():boolean {
+  const offset = this.bb!.__offset(this.bb_pos, 38);
+  return offset ? !!this.bb!.readInt8(this.bb_pos + offset) : false;
+}
+
 static startEvent(builder:flatbuffers.Builder) {
-  builder.startObject(16);
+  builder.startObject(18);
 }
 
 static addTopicId(builder:flatbuffers.Builder, topicId:bigint) {
@@ -219,6 +229,14 @@ static addVersion(builder:flatbuffers.Builder, version:bigint) {
 
 static addExpiresAtMs(builder:flatbuffers.Builder, expiresAtMs:bigint) {
   builder.addFieldInt64(15, expiresAtMs, BigInt('0'));
+}
+
+static addIdempotencyKey(builder:flatbuffers.Builder, idempotencyKeyOffset:flatbuffers.Offset) {
+  builder.addFieldStruct(16, idempotencyKeyOffset, 0);
+}
+
+static addIdempotencyShared(builder:flatbuffers.Builder, idempotencyShared:boolean) {
+  builder.addFieldInt8(17, +idempotencyShared, +false);
 }
 
 static endEvent(builder:flatbuffers.Builder):flatbuffers.Offset {

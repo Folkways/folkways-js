@@ -47,6 +47,19 @@ enum GapReason : ubyte {
   SlowConsumer = 3,
 }
 
+// How the service classified a publish that carried a producer sequence. Only
+// such a publish is answered with a value other than Unspecified.
+enum PublishOutcome : ubyte {
+  // level, epoch and seq describe the receipt.
+  Unspecified = 0,
+  // The event is committed, but its cursor is no longer known: epoch and seq
+  // are 0. Do not resend.
+  CommittedReceiptUnavailable = 1,
+  // The service cannot tell whether the original was stored, and stored
+  // nothing now. Resending may duplicate.
+  Uncertain = 2,
+}
+
 enum FlowAction : ubyte {
   Resume = 0,
   Pause = 1,
@@ -156,6 +169,14 @@ table Event {
   version: ulong;
   // Signal deadline in Unix milliseconds; 0 means unknown, max ulong means no expiry.
   expires_at_ms: ulong;
+  // The publish's idempotency_key: the event's logical id, scoped by segment,
+  // topic and publisher. A publisher that retries after a service crash can
+  // make one logical event appear under two cursors; a subscriber that
+  // already applied this id skips it. Zero: none.
+  idempotency_key: Uuid128;
+  // The key counts whoever published the event. Such a key names one event
+  // for 10 minutes only, so compare server_ts_ms too.
+  idempotency_shared: bool;
 }
 
 // A right the node granted: operations on the topics a pattern matches.
@@ -257,6 +278,11 @@ table Publish {
   headers: [Header];
   // event name; `delivery` above becomes the event's type.
   name: string;
+  // The publishing instance and its increasing publish counter, which let
+  // the service classify a retry. Both 0: absent. Needs idempotency_key.
+  // PubAck.producer_seq confirms that the service used them.
+  producer_id: Uuid128;
+  producer_seq: ulong;
 }
 
 table Subscribe {
@@ -337,6 +363,11 @@ table PubAck {
   // the uid the owner minted for this event (stream and kv), so
   // a sender can point at its own message before it is delivered back.
   uid: Uuid128;
+  // set only in answer to a publish with a producer sequence.
+  outcome: PublishOutcome;
+  // Echo of Publish.producer_seq when the service classified the publish by
+  // it; 0 means it did not.
+  producer_seq: ulong;
 }
 
 table SubAck {

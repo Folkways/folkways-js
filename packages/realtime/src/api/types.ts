@@ -175,6 +175,15 @@ export interface Message<T = unknown, E extends string = string> {
   readonly data: T;
   /** Stable id minted by the topic owner; survives node restarts. Point receipts and edits at it. */
   readonly uid?: string;
+  /**
+   * The publisher's own name for a stream event, from its idempotency key.
+   * An event that was stored twice, because its publisher retried after a
+   * node crash, has two cursors and two uids but one `logicalId`: record it
+   * with what you save to apply each event once. Keys that a backend shares
+   * between publishers name one event for 10 minutes only, so compare
+   * `serverTime` too. Absent from nodes that don't send it.
+   */
+  readonly logicalId?: string;
   /** Position in the topic; mixed topics number only stream events, single-type topics may number state events too. */
   readonly cursor?: Cursor;
   /** Cursor-derived ID when numbered, otherwise UID when available; signals without either use a best-effort local display key. Use uid for lasting references. */
@@ -250,6 +259,35 @@ export interface PublishReceipt {
   readonly serverTime: number;
 }
 
+/**
+ * A recoverable publish that needs the app's decision. The SDK neither sends
+ * it again, which could publish it twice, nor drops it.
+ */
+export interface UnresolvedPublish<T = unknown> {
+  /** The idempotency key it was published with (32 hex digits). */
+  readonly id: string;
+  readonly topic: string;
+  /** Event name. */
+  readonly name: string;
+  readonly data: T;
+  readonly headers: Readonly<Record<string, string>>;
+  /** When `publish` was called (Unix ms, this device's clock). */
+  readonly createdAt: number;
+  /**
+   * `uncertain`: the node can't tell whether it has the event.
+   * `expired`: no answer within `outbox.maxAgeMs`.
+   * `rejected`: the node refused it; see `error`.
+   */
+  readonly reason: 'uncertain' | 'expired' | 'rejected';
+  /** The event may have been published. When false, `resend()` can't publish it twice. */
+  readonly maybeDelivered: boolean;
+  readonly error: RealtimeError;
+  /** Publishes the data as a new event, under a new key. */
+  resend(): Promise<PublishReceipt>;
+  /** Drops it. */
+  discard(): void;
+}
+
 // ----------------------------------------------------------- subscribing
 
 export type StartFrom = 'latest' | 'oldest' | { after: Cursor | string } | { last: number };
@@ -263,6 +301,29 @@ export interface SubscribeOptions<E extends string = string> {
   types?: readonly Delivery[];
   /** Event names to receive. Default: all. */
   events?: readonly E[];
+  /**
+   * Skips a stream event this consumer already handled, when it was stored
+   * twice because its publisher retried after a node crash. What was handled
+   * is recorded in the local store after the handler succeeds and before the
+   * cursor is saved; the cursor moves past skipped events. An event whose
+   * handler throws is not recorded: the cursor moves on, and another copy
+   * reaches the handler. Without a handler, an event counts as handled when
+   * listeners and iterators get it. This is not exactly-once processing: an
+   * app that dies between the two, or whose store refuses the record, can see
+   * the event again after a reload. For effects that must happen once, save
+   * `message.logicalId` together with the effect.
+   * Needs a node that sends `logicalId`; does nothing with older ones.
+   */
+  skipDuplicates?: boolean | SkipDuplicatesOptions;
+}
+
+export interface SkipDuplicatesOptions {
+  /** Tells this consumer apart from others of the same topic that handle its events separately. Default `'default'`. */
+  name?: string;
+  /** How long handled events are remembered. Default and minimum: 24 hours. */
+  maxAgeMs?: number;
+  /** How many are remembered, per topic. Default 10 000. */
+  maxEntries?: number;
 }
 
 export type SubscriptionStatus = 'pending' | 'active' | 'resyncing' | 'failed' | 'ended' | 'closed';

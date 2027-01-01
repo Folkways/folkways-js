@@ -28,6 +28,7 @@ export type {
   PublishReceipt,
   ResourceDiagnostics,
   Segment,
+  SkipDuplicatesOptions,
   SetReady,
   SetSubscribeOptions,
   Session,
@@ -38,6 +39,7 @@ export type {
   TokenProvider,
   TokenReason,
   TokenSource,
+  UnresolvedPublish,
 } from './types';
 export { Topic } from './topic';
 export {

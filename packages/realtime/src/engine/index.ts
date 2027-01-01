@@ -2,8 +2,10 @@
  * Layer 2: the engine. Layer 1 imports from here only; this module also
  * re-exports the few wire types layer 1 needs, so it never reaches layer 3.
  */
-export { Engine, type ConnectionState, type EngineConfig, type EngineEvents, type ReconnectInfo, type ReconnectOptions } from './engine';
+export { Engine, type ConnectionState, type EngineConfig, type EngineEvents, type PublishContext, type ReconnectInfo, type ReconnectOptions } from './engine';
 export type { FlowState } from './publish-queue';
+export { AppliedEvents, type AppliedEventsOptions, SHARED_KEY_WINDOW_MS, logicalIdOf } from './applied-events';
+export type { SavedPublish, UnresolvedInfo } from './recoverable';
 export type { CloseInfo, SessionInfo } from './session';
 export type { ActiveInfo, DeliveredEvent, GapInfo, StoredValue, SubscribeSpec, TopicEntry, TopicListener, ValueMaps } from './subscriptions';
 export { type CursorStore, memoryCursorStore } from './cursor-store';

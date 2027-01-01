@@ -126,6 +126,10 @@ function encodeBody(b: Builder, msg: ClientMsg): [fb.ClientBody, Offset] {
       if (p.clientTsMs) fb.Publish.addClientTsMs(b, u64(p.clientTsMs));
       if (headers) fb.Publish.addHeaders(b, headers);
       if (name) fb.Publish.addName(b, name);
+      if (p.producerId && p.producerSeq) {
+        fb.Publish.addProducerId(b, fb.Uuid128.createUuid128(b, p.producerId.hi, p.producerId.lo));
+        fb.Publish.addProducerSeq(b, p.producerSeq);
+      }
       return [fb.ClientBody.Publish, fb.Publish.endPublish(b)];
     }
     case 'subscribe':
@@ -182,6 +186,13 @@ function checkLen(len: number, minElemBytes: number, total: number): number {
   return len;
 }
 
+/** Absent and all-zero are the same. */
+const uuidOf = (u: fb.Uuid128 | null): { hi: bigint; lo: bigint } | undefined => {
+  const hi = u?.hi() ?? 0n;
+  const lo = u?.lo() ?? 0n;
+  return hi === 0n && lo === 0n ? undefined : { hi, lo };
+};
+
 const cursorOf = (c: fb.Cursor | null): Cursor | undefined => (c ? { epoch: c.epoch(), seq: c.seq() } : undefined);
 
 function decodeEvent(e: fb.Event | null, total: number): WireEvent {
@@ -196,9 +207,6 @@ function decodeEvent(e: fb.Event | null, total: number): WireEvent {
   checkLen(e.payloadLength(), 1, total);
   const key = e.key();
   const name = e.name();
-  const uid = e.uid();
-  const uidHi = uid?.hi() ?? 0n;
-  const uidLo = uid?.lo() ?? 0n;
   const version = e.version();
   const expiresAtMs = e.expiresAtMs();
   return {
@@ -215,9 +223,11 @@ function decodeEvent(e: fb.Event | null, total: number): WireEvent {
     payload: e.payloadArray() ?? new Uint8Array(0),
     delivery: e.delivery(),
     name: name === null || name === '' ? undefined : name,
-    uid: uidHi === 0n && uidLo === 0n ? undefined : { hi: uidHi, lo: uidLo },
+    uid: uuidOf(e.uid()),
     version: version === 0n ? undefined : version,
     expiresAtMs: expiresAtMs === 0n ? undefined : expiresAtMs,
+    idempotencyKey: uuidOf(e.idempotencyKey()),
+    idempotencyShared: e.idempotencyShared() || undefined,
   };
 }
 
@@ -334,9 +344,6 @@ function decodeServerBody(f: fb.ServerFrame, total: number): ServerMsg {
     }
     case B.PubAck: {
       const b = f.body(new fb.PubAck()) as fb.PubAck;
-      const uid = b.uid();
-      const uidHi = uid?.hi() ?? 0n;
-      const uidLo = uid?.lo() ?? 0n;
       return {
         type: 'pubAck',
         topicId: b.topicId(),
@@ -344,7 +351,9 @@ function decodeServerBody(f: fb.ServerFrame, total: number): ServerMsg {
         cursor: { epoch: b.epoch(), seq: b.seq() },
         duplicate: b.duplicate(),
         serverTsMs: ms(b.serverTsMs()),
-        uid: uidHi === 0n && uidLo === 0n ? undefined : { hi: uidHi, lo: uidLo },
+        uid: uuidOf(b.uid()),
+        outcome: b.outcome() || undefined,
+        producerSeq: b.producerSeq() || undefined,
       };
     }
     case B.SubAck: {

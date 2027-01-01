@@ -10,8 +10,9 @@ import { toMessage } from './message';
 import type { Subscription } from './subscription';
 import { Topic } from './topic';
 import { TopicSet } from './topic-set';
+import { UnresolvedPublishes } from './unresolved';
 import { ViewRegistry } from './views';
-import type { CloseOptions, ConnectOptions, Connection, Delivery, EventFilter, EventMap, LiveView, Message, ResourceDiagnostics, Session, TokenSource } from './types';
+import type { CloseOptions, ConnectOptions, Connection, Delivery, EventFilter, EventMap, LiveView, Message, ResourceDiagnostics, Session, TokenSource, UnresolvedPublish } from './types';
 
 /** Welcome feature announcing personal `$user/{identity}` topics. */
 export const USER_TOPICS_FEATURE = 'user-topics';
@@ -41,6 +42,12 @@ export class Realtime {
   readonly connection: Connection;
   /** `client.session` as a live view, for UI bindings. */
   readonly sessionView: LiveView<Session | null>;
+  /**
+   * With `outbox.recoverable`: saved publishes the SDK can't settle alone,
+   * oldest first, as a live view. Each stays, across reloads, until the app
+   * calls its `resend()` or `discard()`. They count toward `pendingPublishes`.
+   */
+  readonly unresolvedPublishes: LiveView<readonly UnresolvedPublish[]>;
 
   private readonly engine: Engine;
   private readonly opts: ResolvedOptions;
@@ -54,6 +61,7 @@ export class Realtime {
     this.opts = resolveOptions(options);
     this.engine = new Engine(this.opts.engine);
     this.views = new ViewRegistry(this.engine);
+    this.unresolvedPublishes = new UnresolvedPublishes(this.engine);
     this.conn = new RealtimeConnection(this.engine);
     this.connection = this.conn;
     this.sessionLive = new Live<Session | null>(null, (err) => this.engine.log.error('session listener threw', { err }));

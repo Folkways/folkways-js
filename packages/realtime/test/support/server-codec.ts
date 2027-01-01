@@ -50,6 +50,8 @@ function events(b: B, evs: readonly WireEvent[], create: (b: B, offs: number[]) 
     if (e.uid) fb.Event.addUid(b, fb.Uuid128.createUuid128(b, e.uid.hi, e.uid.lo));
     if (e.version) fb.Event.addVersion(b, e.version);
     if (e.expiresAtMs) fb.Event.addExpiresAtMs(b, e.expiresAtMs);
+    if (e.idempotencyKey) fb.Event.addIdempotencyKey(b, fb.Uuid128.createUuid128(b, e.idempotencyKey.hi, e.idempotencyKey.lo));
+    if (e.idempotencyShared) fb.Event.addIdempotencyShared(b, true);
     return fb.Event.endEvent(b);
   });
   return create(b, offs);
@@ -154,6 +156,8 @@ function body(b: B, m: ServerMsg): [fb.ServerBody, number] {
       fb.PubAck.addDuplicate(b, m.duplicate);
       fb.PubAck.addServerTsMs(b, BigInt(m.serverTsMs));
       if (m.uid) fb.PubAck.addUid(b, fb.Uuid128.createUuid128(b, m.uid.hi, m.uid.lo));
+      if (m.outcome) fb.PubAck.addOutcome(b, m.outcome);
+      if (m.producerSeq) fb.PubAck.addProducerSeq(b, m.producerSeq);
       return [S.PubAck, fb.PubAck.endPubAck(b)];
     case 'subAck': {
       const deliveries = m.deliveries.length ? fb.SubAck.createDeliveriesVector(b, [...m.deliveries]) : 0;
@@ -301,6 +305,8 @@ function msg(f: fb.ClientFrame): ClientMsg {
           clientTsMs: Number(p.clientTsMs()),
           headers,
           name: p.name() ?? undefined,
+          producerId: p.producerId() ? { hi: p.producerId()!.hi(), lo: p.producerId()!.lo() } : undefined,
+          producerSeq: p.producerSeq() || undefined,
         },
       };
     }

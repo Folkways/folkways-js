@@ -1,5 +1,7 @@
 import {
   type ActiveInfo,
+  AppliedEvents,
+  type AppliedEventsOptions,
   type DeliveredEvent,
   DeliveryClass,
   type Engine,
@@ -32,6 +34,7 @@ export type SubscriptionEvents<M> = {
 export interface SubscriptionFilter {
   readonly types?: readonly DeliveryClass[];
   readonly events?: readonly string[];
+  readonly skipDuplicates?: AppliedEventsOptions;
 }
 
 /**
@@ -53,6 +56,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   private rejectReady!: (e: RealtimeError) => void;
   private readonly entry: TopicEntry;
   private readonly inboxes = new Set<AsyncInbox<M>>();
+  private readonly applied?: AppliedEvents;
 
   constructor(
     readonly topic: string,
@@ -70,6 +74,7 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     });
     this.ready.catch(() => {}); // reported through `error` too; never unhandled
     this.onListenerError = (err) => engine.log.error('subscription listener threw', { topic, err });
+    if (filter.skipDuplicates) this.applied = new AppliedEvents(engine.store, topic, filter.skipDuplicates, engine.log);
     this.entry = engine.subscribe(topic, spec, this);
   }
 
@@ -128,8 +133,23 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
   async onEvent(d: DeliveredEvent): Promise<void> {
     if (this.isTerminal() || !this.wants(d)) return;
     const m = toMessage(d) as M;
-    await this.deliver(m);
+    const applied = d.delivery === DeliveryClass.Durable ? this.applied : undefined;
+    if (applied) {
+      await applied.load();
+      if (this.isTerminal()) return;
+      if (applied.has(d.event)) {
+        await applied.add(d.event);
+        if (m.cursor) this.cursorValue = m.cursor;
+        return;
+      }
+    }
+    const handled = await this.deliver(m);
     if (this.isTerminal()) return;
+    // Not recorded when the handler failed: another copy is another try.
+    if (applied && handled) {
+      await applied.add(d.event);
+      if (this.isTerminal()) return;
+    }
     for (const inbox of this.inboxes) if (!inbox.offer(m, m.payload.byteLength + 256)) this.inboxes.delete(inbox);
     if (m.cursor) this.cursorValue = m.cursor;
     this.emit('message', m);
@@ -190,14 +210,16 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     return !this.events || this.events.has(d.event.name ?? '');
   }
 
-  private async deliver(m: M): Promise<void> {
-    if (!this.handler) return;
+  /** Whether the event is handled: false when the handler failed. Without one it is, by handing it to listeners and iterators. */
+  private async deliver(m: M): Promise<boolean> {
     try {
-      await this.handler(m);
+      await this.handler?.(m);
+      return true;
     } catch (err) {
-      if (this.isTerminal()) return;
+      if (this.isTerminal()) return false;
       if (this.listenerCount('error') > 0) this.emit('error', err as Error);
       else this.engine.log.error('message handler threw', { topic: this.topic, err });
+      return false;
     }
   }
 

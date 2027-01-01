@@ -7,7 +7,7 @@ import { Buffer } from 'node:buffer';
 import { RealtimeError } from '../../shared/errors';
 import { signalDeadlineFromPacket, signalNow } from '../../shared/signal-clock';
 import { decodeServerPacket, encodeClientPacket } from './codec';
-import { AckMode, ContentType, DEFAULT_LIMITS, DeliveryClass, GapReason, OnGap, StartAt, type ClientMsg, type ServerMsg } from './model';
+import { AckMode, ContentType, DEFAULT_LIMITS, DeliveryClass, GapReason, OnGap, PublishOutcome, StartAt, type ClientMsg, type ServerMsg } from './model';
 
 const BIG = (1n << 63n) + 12345n; // above 2^53 and 2^63
 
@@ -33,6 +33,8 @@ describe('client packets', () => {
         clientTsMs: 1_700_000_000_000,
         headers: [['trace', 'abc']],
         name: 'message',
+        producerId: { hi: BIG, lo: 7n },
+        producerSeq: BIG,
       },
     },
     {
@@ -99,6 +101,8 @@ describe('server packets', () => {
     delivery: DeliveryClass.LastValue,
     name: 'location',
     uid: { hi: BIG, lo: 3n },
+    idempotencyKey: { hi: 4n, lo: BIG },
+    idempotencyShared: true,
     version: 41n,
   });
   const msgs: ServerMsg[] = [
@@ -129,6 +133,7 @@ describe('server packets', () => {
     { type: 'opOk' },
     { type: 'opError', code: Code.RateLimited, message: 'slow down', retryAfterMs: 10, topicId: 3n },
     { type: 'pubAck', topicId: 3n, level: AckMode.Accepted, cursor: { epoch: BIG, seq: 8n }, duplicate: true, serverTsMs: 4, uid: { hi: 1n, lo: BIG } },
+    { type: 'pubAck', topicId: 3n, level: AckMode.Accepted, cursor: { epoch: 0n, seq: 0n }, duplicate: false, serverTsMs: 4, outcome: PublishOutcome.Uncertain, producerSeq: BIG },
     {
       type: 'subAck',
       topicId: 3n,

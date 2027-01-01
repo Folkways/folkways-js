@@ -52,7 +52,7 @@ export function scopePrefix(segment: string | undefined, identity: string | unde
 }
 
 /** Key families under a scope. */
-export const KEYS = { cursor: 'c/', outbox: 'o/', messages: 'm/', values: 'v/' } as const;
+export const KEYS = { cursor: 'c/', outbox: 'o/', messages: 'm/', values: 'v/', saved: 'p/', applied: 'd/' } as const;
 
 /**
  * The store as the engine uses it: every key under the current
@@ -130,11 +130,17 @@ export class ScopedStore {
     }
   }
 
+  /** Wipes a scope except the recoverable publishes saved in it. */
+  async wipeExceptSaved(prefix = this.prefixValue): Promise<void> {
+    if (prefix === undefined) return;
+    for (const family of Object.values(KEYS)) if (family !== KEYS.saved) await this.wipe(prefix + family);
+  }
+
   /** Drops data of topics the current rights no longer allow reading. */
   async prune(capabilities: readonly WireCapability[]): Promise<void> {
     if (capabilities.length === 0 || this.prefixValue === undefined) return;
     const allowed = (topic: string) => capabilities.some((c) => c.ops.includes('subscribe') && topicMatches(c.topic, topic));
-    for (const family of [KEYS.cursor, KEYS.messages, KEYS.values]) {
+    for (const family of [KEYS.cursor, KEYS.messages, KEYS.values, KEYS.applied]) {
       for (const key of await this.keys(family)) {
         const topic = decodeURIComponent(key.slice(family.length).split('/')[0]!);
         if (!allowed(topic)) await this.delete(key);

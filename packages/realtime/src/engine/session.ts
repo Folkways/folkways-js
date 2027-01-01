@@ -43,6 +43,8 @@ export interface Session {
   open(signal: AbortSignal): Promise<SessionInfo>;
   readonly closed: Promise<CloseInfo>;
   readonly limits: Limits;
+  /** When the node was last heard (Unix ms, local clock); absent when requests can reach different nodes. */
+  readonly heardAt?: number;
   sendPublishes(items: OutboundPublish[]): void;
   /** The registry changed: subscribe new entries, unsubscribe removed ones. */
   syncSubscriptions(): void;

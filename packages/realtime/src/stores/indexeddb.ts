@@ -31,13 +31,30 @@ export function indexedDbStore(name = 'folkways', impl?: IndexedDbImpl): Store {
   if (!idb || !Range) throw new Error('indexedDbStore needs IndexedDB (browsers); use memoryStore() or fileStore() elsewhere');
   let db: Promise<IDBDatabase> | undefined;
   const open = (): Promise<IDBDatabase> =>
-    (db ??= new Promise((resolve, reject) => {
+    (db ??= new Promise<IDBDatabase>((resolve, reject) => {
       const req = idb.open(name, 1);
       req.onupgradeneeded = () => req.result.createObjectStore(STORE);
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        // The browser can close it, for example when the user clears the site's data: the next call opens it again.
+        req.result.onclose = () => (db = undefined);
+        resolve(req.result);
+      };
       req.onerror = () => reject(req.error);
+    }).catch((err) => {
+      db = undefined;
+      throw err;
     }));
   const tx = async (mode: IDBTransactionMode) => (await open()).transaction(STORE, mode).objectStore(STORE);
+  /** Resolves at the commit: a write over the quota can fail that late, after the request itself succeeded. */
+  const write = async (op: (store: IDBObjectStore) => void): Promise<void> => {
+    const store = await tx('readwrite');
+    await new Promise<void>((resolve, reject) => {
+      const t = store.transaction;
+      t.oncomplete = () => resolve();
+      t.onabort = () => reject(t.error ?? new Error('IndexedDB transaction aborted'));
+      op(store);
+    });
+  };
   const range = (prefix: string) => Range.bound(prefix, `${prefix}\uffff`);
   return {
     persistent: true,
@@ -45,17 +62,11 @@ export function indexedDbStore(name = 'folkways', impl?: IndexedDbImpl): Store {
       const v = await promisify((await tx('readonly')).get(key));
       return typeof v === 'string' ? v : undefined;
     },
-    async set(key, value) {
-      await promisify((await tx('readwrite')).put(value, key));
-    },
-    async delete(key) {
-      await promisify((await tx('readwrite')).delete(key));
-    },
+    set: (key, value) => write((s) => s.put(value, key)),
+    delete: (key) => write((s) => s.delete(key)),
     async keys(prefix) {
       return (await promisify((await tx('readonly')).getAllKeys(range(prefix)))).map(String);
     },
-    async clear(prefix) {
-      await promisify((await tx('readwrite')).delete(range(prefix)));
-    },
+    clear: (prefix) => write((s) => s.delete(range(prefix))),
   };
 }
