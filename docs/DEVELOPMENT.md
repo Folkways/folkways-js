@@ -114,6 +114,8 @@ Add tests next to the code you change. Engine behaviour is easiest to test with 
 
 The Node TLS tests use OpenSSL to generate a short-lived certificate on loopback. For the optional two-node drain test, set `FOLKWAYS_TEST_RTE_BIN` to the local node executable, `FOLKWAYS_TEST_DRAIN_CONFIG` to a disposable first node's config and `FOLKWAYS_TEST_DRAIN_WS_URL` to its WebSocket endpoint. Run the second local node at the regular integration endpoints. Give both nodes the same issuer secret and test segment, separate ports, and independent topic stores. The test starts the first process and sends it SIGTERM, verifies the resumed connection on the second, and checks gap recovery and live delivery. The single-node drop test checks ordered replay against retained history.
 
+For the optional crash test of recoverable publishes, set `FOLKWAYS_TEST_RTE_BIN`, `FOLKWAYS_TEST_CRASH_CONFIG` to the config of a disposable node that keeps topics on disk, and `FOLKWAYS_TEST_CRASH_WS_URL` and `FOLKWAYS_TEST_CRASH_HTTP_URL` to its endpoints. Over each transport, the test drops the connection when a receipt arrives, kills the node with SIGKILL, starts it again, and checks that the retry has the same key, producer and sequence, settles on the first receipt, and is stored and delivered once.
+
 ## Lint and type-check
 
 ```bash

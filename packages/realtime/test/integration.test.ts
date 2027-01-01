@@ -13,9 +13,14 @@ import {
   defineTopic,
 } from '../src';
 import { Rest } from '../src/server';
-import type { StreamConnection } from '../src/transport/types';
+import { HttpTransport } from '../src/transport/http';
+import { type RequestTransport, type StreamConnection, TransportError } from '../src/transport/types';
 import { WebSocketTransport } from '../src/transport/websocket';
+import { decodeServerPacket } from '../src/transport/wire/codec';
+import type { PubAck, PublishBody } from '../src/transport/wire/model';
 import { until } from './support/fake-transport';
+import { diskStore } from './support/recoverable';
+import { decodeClientPacket } from './support/server-codec';
 import { mintToken as signTestToken } from './support/token';
 
 const env = process.env;
@@ -92,6 +97,54 @@ class KillableWs implements StreamTransport {
     this.conns.push(c);
     return c;
   }
+}
+
+/**
+ * Both transports, with a record of every publish sent. While `losing`, the
+ * connection drops whenever a receipt arrives, and the client never sees it.
+ */
+class LosesReceipts {
+  losing = false;
+  readonly sent: PublishBody[] = [];
+  readonly lost: PubAck[] = [];
+
+  private out(packet: Uint8Array): void {
+    for (const { msg } of decodeClientPacket(packet)) if (msg.type === 'publish') this.sent.push(msg.publish);
+  }
+  private loses(packets: Uint8Array[]): boolean {
+    if (!this.losing) return false;
+    const receipts = packets.flatMap((p) => decodeServerPacket(p)).flatMap(({ msg }) => (msg.type === 'pubAck' ? [msg] : []));
+    this.lost.push(...receipts);
+    return receipts.length > 0;
+  }
+
+  readonly stream: StreamTransport = {
+    kind: 'websocket',
+    available: () => true,
+    connect: async (url, signal) => {
+      const inner = await new WebSocketTransport().connect(url, signal);
+      const conn: StreamConnection = {
+        send: (p) => { this.out(p); inner.send(p); },
+        close: (code, reason) => inner.close(code, reason),
+        get bufferedAmount() { return inner.bufferedAmount; },
+        onPacket: () => {}, onProtocolError: () => {}, onClose: () => {},
+      };
+      inner.onPacket = (p) => (this.loses([p]) ? inner.close(4000, 'test drop') : conn.onPacket(p));
+      inner.onProtocolError = (m) => conn.onProtocolError(m);
+      inner.onClose = (e) => conn.onClose(e);
+      return conn;
+    },
+  };
+  readonly request: RequestTransport = {
+    kind: 'http',
+    available: () => true,
+    request: async (base, path, token, packet, signal) => {
+      this.out(packet);
+      const reply = await new HttpTransport().request(base, path, token, packet, signal);
+      if (this.loses(reply.packets)) throw new TransportError('test drop');
+      return reply;
+    },
+  };
 }
 
 async function open(sub: string, opts: Partial<RealtimeOptions> = {}): Promise<Realtime> {
@@ -530,6 +583,70 @@ live('ephemeral signals', () => {
     // A signal resolves without a receipt.
     await expect(bob.topic(topic).publish('typing', { typing: false }, { delivery: 'signal' })).resolves.toBeUndefined();
   });
+});
+
+describe.skipIf(!enabled || !env.FOLKWAYS_TEST_CRASH_CONFIG)('a recoverable publish whose receipt is lost in a node crash', () => {
+  const start = async () => {
+    const node = spawn(required('FOLKWAYS_TEST_RTE_BIN'), ['--config', required('FOLKWAYS_TEST_CRASH_CONFIG')], { stdio: 'ignore' });
+    await once(node, 'spawn');
+    for (const name of ['FOLKWAYS_TEST_CRASH_WS_URL', 'FOLKWAYS_TEST_CRASH_HTTP_URL']) {
+      const url = required(name).replace(/^ws/, 'http');
+      while (!(await fetch(url).then(() => true, () => false))) {
+        if (node.exitCode !== null) throw new Error('the node did not start; is one of its ports taken?');
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    }
+    return node;
+  };
+
+  it.each(['websocket', 'http'] as const)('is stored and delivered once, and settles on the first receipt, over %s', async (transport) => {
+    const endpoints = { websocket: required('FOLKWAYS_TEST_CRASH_WS_URL'), http: required('FOLKWAYS_TEST_CRASH_HTTP_URL') };
+    const online = { endpoints, connectTimeoutMs: 0 };
+    let node = await start();
+    try {
+      const link = new LosesReceipts();
+      const store = diskStore();
+      const alice = await open('alice', { ...online, transports: [transport], transportOverrides: link, store, outbox: { recoverable: true } });
+      const bob = await open('bob', { ...online, transports: ['websocket'] });
+      const name = `chat/${uniq()}`;
+      const got: unknown[] = [];
+      await bob.topic(name).subscribe((m) => void got.push(m.data)).ready;
+      const first = await alice.topic(name).publish('message', 'first');
+
+      link.losing = true;
+      const second = alice.topic(name).publish('message', 'second');
+      await until(() => link.lost.length > 0 && got.length === 2, 10_000);
+      const { cursor } = link.lost[0]!;
+      // A node that only accepted it may need a moment to have it on disk.
+      if (first.level !== 'committed') await new Promise((r) => setTimeout(r, 1_000));
+      const exited = once(node, 'exit');
+      node.kill('SIGKILL');
+      await exited;
+      link.losing = false;
+      node = await start();
+
+      await expect(second).resolves.toMatchObject({ level: first.level, duplicate: true, cursor });
+      // Every attempt was the same publish to the node: same key, producer and sequence.
+      const text = (p: PublishBody) => new TextDecoder().decode(p.payload);
+      const attempts = link.sent.filter((p) => text(p).includes('second'));
+      expect(attempts.length).toBeGreaterThan(1);
+      for (const a of attempts) expect(a).toEqual(attempts[0]);
+      await alice.topic(name).publish('message', 'third');
+      await until(() => got.length === 3, 10_000);
+      const history: unknown[] = [];
+      (await open('carol', online)).topic(name).subscribe((m) => void history.push(m.data), { from: { after: first.cursor! } });
+      await until(() => history.length === 2, 10_000);
+      await new Promise((r) => setTimeout(r, 300));
+      expect([got, history]).toEqual([['first', 'second', 'third'], ['second', 'third']]);
+      expect(alice.unresolvedPublishes.getSnapshot()).toEqual([]);
+      const { producerSeq, idempotencyKey } = attempts[0]!;
+      console.info(JSON.stringify({ transport, level: first.level, attempts: attempts.length, receiptsLost: link.lost.length, producerSeq, idempotencyKey, cursor, retry: await second }, (_k, v: unknown) => (typeof v === 'bigint' ? String(v) : v)));
+    } finally {
+      const exited = node.exitCode === null && node.signalCode === null ? once(node, 'exit') : undefined;
+      node.kill('SIGKILL');
+      await exited;
+    }
+  }, 60_000);
 });
 
 live('resume after a dropped connection', () => {
