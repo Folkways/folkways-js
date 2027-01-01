@@ -205,9 +205,10 @@ describe.runIf(name)(`recoverable publishes in ${name}`, () => {
       // Noise, as a browser may compress what it stores.
       let noise = '';
       while (noise.length < 4 << 20) noise += btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(3000))));
+      // The first error counts: after it, Firefox takes only deletes in the next transaction and refuses a put with InvalidStateError.
       let n = 0;
       for (const size of [4 << 20, 1 << 20, 1 << 18, 1 << 15]) for (;;) {
-        try { await store.set('junk/' + n, noise.slice(0, size)); n++; } catch (e) { window.full = e.name; break; }
+        try { await store.set('junk/' + n, noise.slice(0, size)); n++; } catch (e) { window.full ??= e.name; break; }
         if (n > 200) throw new Error('never full: ' + JSON.stringify(await navigator.storage.estimate()));
       }
       await open(args[0]).connect();
