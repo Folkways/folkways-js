@@ -201,13 +201,16 @@ describe.runIf(name)(`recoverable publishes in ${name}`, () => {
     const t = await tab();
     await t.quota(20 << 20);
     const full = await t.run(`${SETUP}
+      // Browsers compress what they store, and the quota counts what is left.
+      let noise = '';
+      while (noise.length < 4 << 20) noise += btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(3000))));
       let n = 0;
       for (const size of [4 << 20, 1 << 20, 1 << 18, 1 << 15]) for (;;) {
-        try { await store.set('junk/' + n, 'x'.repeat(size)); n++; } catch (e) { window.full = e.name; break; }
-        if (n > 200) throw new Error('never full');
+        try { await store.set('junk/' + n, noise.slice(0, size)); n++; } catch (e) { window.full = e.name; break; }
+        if (n > 200) throw new Error('never full: ' + JSON.stringify(await navigator.storage.estimate()));
       }
       await open(args[0]).connect();
-      const result = await window.client.topic('chat/1').publish('message', { i: 1, pad: 'x'.repeat(300000) }).then(() => 'sent', (e) => [e.codeName, e.cause?.name]);
+      const result = await window.client.topic('chat/1').publish('message', { i: 1, pad: noise.slice(0, 300000) }).then(() => 'sent', (e) => [e.codeName, e.cause?.name]);
       return [window.full, result, (await saved()).length];
     `, token);
     expect(full).toEqual(['QuotaExceededError', ['StoreFailed', 'QuotaExceededError'], 0]);
