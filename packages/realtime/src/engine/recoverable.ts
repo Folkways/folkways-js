@@ -29,8 +29,16 @@ export interface SavedPublish {
   readonly createdAt: number;
   /** Measured offset to the node's clock at `createdAt`, when known. */
   readonly clockOffset?: number;
+  /**
+   * The node accepted it at `at` (Unix ms, this device's clock), without
+   * saying that it is on disk. No `cursor`: the node has lost it since.
+   */
+  readonly accepted?: { readonly at: number; readonly cursor?: string };
   readonly unresolved?: UnresolvedInfo;
 }
+
+/** Where a publish stands while it is being saved: given up, its copy goes unless it was `left` for a later page. */
+export type SaveFate = 'wanted' | 'left' | 'dropped';
 
 export interface RecoverableOptions {
   /** How long after its creation a publish may still be sent or answered. */
@@ -60,6 +68,8 @@ class SavedScope {
   loaded = false;
   producer?: Promise<Uuid128>;
   ended = false;
+  /** Publishes on their way into the store. */
+  readonly saving = new Set<Promise<unknown>>();
 
   constructor(readonly prefix: string) {}
 
@@ -147,39 +157,69 @@ export class RecoverableOutbox {
 
   /**
    * Saves a publish under the next number, before it is sent. Resolves with
-   * undefined, having saved nothing, when it is no longer `wanted`.
+   * undefined when it was given up meanwhile. `replaces`: the key of the
+   * unresolved one whose place in the store it takes, in the same write.
    */
-  async save(topic: string, body: PublishBody, createdAt: number, wanted: () => boolean): Promise<SavedPublish | undefined> {
-    const seq = ++this.seq;
+  async save(topic: string, body: PublishBody, createdAt: number, fate: () => SaveFate, replaces?: string): Promise<SavedPublish | undefined> {
     const scope = this.scopeValue ?? (await this.nextScope());
-    if (!wanted()) return undefined;
+    // Given up before it was known whose it is.
+    if (fate() !== 'wanted') return undefined;
+    const done = this.saveIn(scope, topic, body, createdAt, fate, replaces);
+    scope.saving.add(done);
+    try {
+      return await done;
+    } finally {
+      scope.saving.delete(done);
+    }
+  }
+
+  private async saveIn(scope: SavedScope, topic: string, body: PublishBody, createdAt: number, fate: () => SaveFate, replaces?: string): Promise<SavedPublish | undefined> {
+    const seq = ++this.seq;
     if (scope.anonymous) throw localError(Code.InvalidArgument, 'recoverable publishes need a signed-in identity');
     let item: SavedPublish;
     try {
       // What an earlier page left is read first, so that this one is ordered after it.
       await this.load(scope);
-      const producerId = await (scope.producer ??= this.newProducer(scope));
-      if (!wanted() || scope.ended) return undefined;
+      const producerId = await this.producerOf(scope);
+      if (fate() === 'dropped') return undefined;
+      const old = replaces === undefined ? undefined : scope.unresolved.get(replaces);
       this.lastStamp = Math.max(this.lastStamp, Date.now());
       item = {
-        key: savedKey(this.lastStamp, producerId, seq),
+        key: old?.key ?? savedKey(this.lastStamp, producerId, seq),
         topic,
         body: { ...body, producerId, producerSeq: seq },
         createdAt,
         clockOffset: this.opts.clockOffset(),
       };
+      const undo = () => {
+        if (old) this.update(scope, old);
+        else this.erase(scope.prefix + item.key);
+      };
       try {
         await this.write(scope, item);
       } catch (err) {
         // A store can report a failure after writing: nothing may be left to send later.
-        this.erase(scope.prefix + item.key);
+        undo();
         throw err;
       }
+      const now = fate();
+      if (now === 'dropped') undo();
+      if (now !== 'wanted') return undefined;
+      if (old && scope.unresolved.delete(old.key)) this.opts.changed();
       this.replaceUnresolved(scope, item);
     } catch (err) {
       throw localError(Code.StoreFailed, 'the publish could not be saved, so it was not sent', err);
     }
     return item;
+  }
+
+  /** The node accepted it. Its copy stays until the event can be taken to be on the node's disk. */
+  keepAccepted(item: SavedPublish, accepted: NonNullable<SavedPublish['accepted']>): SavedPublish {
+    const scope = this.scopeOf(item);
+    if (!scope || (item.accepted?.at === accepted.at && item.accepted.cursor === accepted.cursor)) return item;
+    const kept = { ...item, accepted };
+    this.update(scope, kept);
+    return kept;
   }
 
   /** The publish is settled: its copy goes. */
@@ -198,8 +238,7 @@ export class RecoverableOutbox {
     scope.unresolved.set(item.key, kept);
     this.opts.logger.warn('a publish needs a decision', { topic: item.topic, reason: info.reason, maybeDelivered: info.maybeDelivered });
     this.opts.changed();
-    // If this fails, the saved copy is found expired or refused again after a reload.
-    this.write(scope, kept).catch((err) => this.opts.logger.warn('unresolved publish not updated in the store', { err }));
+    this.update(scope, kept);
   }
 
   /** Lets go of everything, leaving the saved copies in the store. Resolves when the store is no longer written to. */
@@ -208,8 +247,9 @@ export class RecoverableOutbox {
     for (const w of this.waiting.splice(0)) w.reject(err);
     const scope = this.scopeValue;
     this.endScope();
-    while (this.writes.size > 0) await Promise.allSettled([...this.writes.values()]);
-    if (scope) this.releaseAll(scope);
+    if (!scope) return;
+    await this.written(scope);
+    this.releaseAll(scope);
   }
 
   /** The app publishes an unresolved one again under its old key: the new copy takes its place. */
@@ -237,7 +277,16 @@ export class RecoverableOutbox {
     scope.ended = true;
     if (scope.unresolved.size > 0) this.opts.changed();
     // Another tab may take over only once nothing here writes to those copies.
-    void Promise.allSettled([...this.writes.values()]).then(() => this.releaseAll(scope));
+    void this.written(scope).then(() => this.releaseAll(scope));
+  }
+
+  /** Resolves when nothing of this scope is being saved or written. */
+  private async written(scope: SavedScope): Promise<void> {
+    for (;;) {
+      const busy = [...scope.saving, ...[...this.writes].flatMap(([key, w]) => (key.startsWith(scope.prefix) ? [w] : []))];
+      if (busy.length === 0) return;
+      await Promise.allSettled(busy);
+    }
   }
 
   private releaseAll(scope: SavedScope): void {
@@ -254,12 +303,20 @@ export class RecoverableOutbox {
 
   // ------------------------------------------------------------ ownership
 
+  private producerOf(scope: SavedScope): Promise<Uuid128> {
+    return (scope.producer ??= this.newProducer(scope).catch((err) => {
+      scope.producer = undefined;
+      throw err;
+    }));
+  }
+
+  /** Without its lock, another tab would take this client for gone and send its publishes too. */
   private async newProducer(scope: SavedScope): Promise<Uuid128> {
     const id = random128();
     const name = format128(id);
-    const release = (await this.opts.locks.tryAcquire(lockName(name))) ?? (() => {});
-    if (scope.ended) release();
-    else scope.owned.set(name, release);
+    const release = await this.opts.locks.tryAcquire(lockName(name));
+    if (!release) throw new Error('the lock on a new producer id is taken');
+    scope.owned.set(name, release);
     return id;
   }
 
@@ -314,7 +371,7 @@ export class RecoverableOutbox {
       if (item.unresolved) scope.unresolved.set(item.key, item);
       else pending.push(item);
     }
-    if (pending.length < items.length) this.opts.changed();
+    if (items.some((i) => i.unresolved)) this.opts.changed();
     if (pending.length > 0) this.opts.adopt(pending);
   }
 
@@ -328,7 +385,7 @@ export class RecoverableOutbox {
       const o = JSON.parse(value) as Omit<SavedPublish, 'key' | 'body'> & { body: Record<string, unknown> };
       const body = decodeBody(o.body);
       if (!body.idempotencyKey || !body.producerId || !body.producerSeq || typeof o.createdAt !== 'number') throw new Error('incomplete record');
-      return { key, topic: o.topic, body, createdAt: o.createdAt, clockOffset: o.clockOffset, unresolved: o.unresolved };
+      return { key, topic: o.topic, body, createdAt: o.createdAt, clockOffset: o.clockOffset, accepted: o.accepted, unresolved: o.unresolved };
     } catch (err) {
       // Kept: with the right cipher it may be readable again.
       this.opts.logger.error('a saved publish cannot be read; left in the store', { key, err });
@@ -343,6 +400,11 @@ export class RecoverableOutbox {
       if (this.opts.cipher) value = await this.opts.cipher.encrypt(value);
       await this.store.set(k, value);
     });
+  }
+
+  /** Rewrites a copy with what was learned since. If that fails, a reload finds the copy as it was and learns it again. */
+  private update(scope: SavedScope, item: SavedPublish): void {
+    this.write(scope, item).catch((err) => this.opts.logger.warn('a saved publish was not updated in the store', { err }));
   }
 
   /** Deletes a settled copy, and with it those the store refused to delete before. */

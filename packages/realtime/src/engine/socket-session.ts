@@ -100,6 +100,10 @@ export class SocketSession implements Session {
     });
   }
 
+  get heardAt(): number {
+    return this.lastInbound;
+  }
+
   // ------------------------------------------------------------------ open
 
   async open(signal: AbortSignal): Promise<SessionInfo> {

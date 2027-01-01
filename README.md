@@ -150,9 +150,14 @@ const reliable = new Folkways.Realtime({
 });
 ```
 
-Every `stream` publish is then saved before it is sent. If it can't be saved, for example because storage is full, `publish()` rejects with `StoreFailed` and nothing is sent. The copy stays until the node answers. After a reload, or the next sign-in of the same user, saved publishes go out first, in their original order and under their original keys. Of several open tabs, one sends each publish. The order holds per topic; only when the node refuses publishes for their rate can one that it refused end up behind a few sent together with it.
+Every `stream` publish is then saved before it is sent. If it can't be saved, for example because storage is full, `publish()` rejects with `StoreFailed` and nothing is sent. The copy stays until the outcome is known. After a reload, or the next sign-in of the same user, saved publishes go out first, in their original order and under their original keys. Of several open tabs, one sends each publish. That takes [Web Locks](https://developer.mozilla.org/docs/Web/API/Web_Locks_API), which browsers offer on HTTPS and localhost: where a browser can't say which tab owns the copies, `publish()` rejects with `StoreFailed` and saved publishes wait. Outside browsers the clients of one process are kept apart, so give each process its own store. The order holds per topic; only when the node refuses publishes for their rate can one that it refused end up behind a few sent together with it.
 
-The promise settles when the outcome is known, or when `outbox.maxAgeMs` (10 minutes at most) is over. `publishTimeoutMs` and `publishRetries` don't end it. `receipt.level` is `committed` once the event is on the node's disk; a node that can't confirm that answers `accepted`. An abort before the first send drops the publish. After it, or after `close()`, the promise rejects but the copy stays and is still sent. `close({ clear: true })` deletes the copies.
+The promise settles when the outcome is known, or when `outbox.maxAgeMs` (10 minutes at most) is over. `publishTimeoutMs` and `publishRetries` don't end it. An abort before the first send drops the publish. After it, or after `close()`, the promise rejects but the copy stays and the next client sends it. Wait for `close()` to resolve, so that the last publishes are saved too. `close({ clear: true })` deletes the copies.
+
+`receipt.level` tells what the node confirmed:
+
+- **`committed`:** the event is on the node's disk. The copy is deleted.
+- **`accepted`:** the node has the event but can't confirm that it is on disk, as with older nodes. A crash in the next moments can still lose it, so the copy stays for about 10 seconds more. If the connection is lost or the page reloads before that, the SDK asks the node again under the same key, within `maxAgeMs`: a node that still has the event changes nothing, and one that lost it stores it again. Over HTTP it always asks once more, and an event stored again can then come after newer ones. A node that was down for longer than `maxAgeMs` is not asked.
 
 Some publishes can't be settled safely: no answer came in time, the node can't tell whether it has the event, or it refused a publish nobody was waiting for any more. The SDK neither sends these again nor drops them. Show them to the user, or decide in code:
 
@@ -168,7 +173,7 @@ reliable.unresolvedPublishes.subscribe(() => {
 
 Recoverable publishes need a persistent store and a signed-in identity. The store adapters survive a reload or an app crash; a power cut can still lose the last writes. KV events and signals are not affected by the option.
 
-When a node crashes, an event may reach subscribers, get lost and arrive again under a new cursor once its publisher retries. Both copies have the same `message.logicalId`. Pass `skipDuplicates: true` to `subscribe()` to have the SDK remember what your handler processed and skip the copy. An app that dies between the two can still see an event again, so for effects that must happen exactly once, save `logicalId` together with the effect.
+When a node crashes, an event may reach subscribers, get lost and arrive again under a new cursor once its publisher retries. Both copies have the same `message.logicalId`. Pass `skipDuplicates: true` to `subscribe()` to have the SDK remember what your handler processed and skip the copy. This is not exactly-once processing: if the app dies between handling an event and recording it, or the store can't take the record, your handler can get an event again after a reload. For effects that must happen exactly once, save `logicalId` together with the effect.
 
 ## Delivery types
 

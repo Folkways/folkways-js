@@ -1,77 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { Code, decodePayload, type Realtime, type RealtimeError, type RealtimeOptions, Realtime as Client } from '../src/index';
-import { type Store, memoryStore } from '../src/engine/store';
-import { AckMode, DeliveryClass, PublishOutcome, type PubAck, type PublishBody, type ServerMsg } from '../src/transport';
+import { Code, Realtime as Client } from '../src/index';
+import { memoryStore } from '../src/engine/store';
+import { AckMode, DeliveryClass, PublishOutcome, type PublishBody } from '../src/transport';
 import { type FakeConn, FakeRequestTransport, FakeStreamTransport, until } from './support/fake-transport';
+import { EPOCH, MODERN, WINDOW, client, clients, connected, crash, diskStore, failure, receipt, saved, settle, text, uncertain } from './support/recoverable';
 import { DEV_SEGMENT, mintToken } from './support/token';
-
-const EPOCH = 7n;
-const WINDOW = 600_000;
-const clients: Realtime[] = [];
-
-type TestStore = Store & { readonly map: Map<string, string> };
-
-function diskStore(from?: TestStore): TestStore {
-  const map = new Map(from?.map);
-  return {
-    map,
-    persistent: true,
-    get: async (k) => map.get(k),
-    set: async (k, v) => void map.set(k, v),
-    delete: async (k) => void map.delete(k),
-    keys: async (p) => [...map.keys()].filter((k) => k.startsWith(p)),
-    clear: async (p) => {
-      for (const k of [...map.keys()]) if (k.startsWith(p)) map.delete(k);
-    },
-  };
-}
-
-const saved = (store: TestStore, who = 'alice') => [...store.map.keys()].filter((k) => k.startsWith(`fw/${DEV_SEGMENT}/${who}/p/`)).sort();
-
-function client(fake: FakeStreamTransport, store: Store, opts: Partial<RealtimeOptions> = {}): Realtime {
-  const c = new Client({
-    endpoints: { websocket: 'ws://fake/v1/ws' },
-    transports: ['websocket'],
-    token: mintToken('alice'),
-    reconnect: { initialDelayMs: 1, maxDelayMs: 5 },
-    connectTimeoutMs: 0,
-    transportOverrides: { stream: fake },
-    store,
-    outbox: { recoverable: true },
-    ...opts,
-  });
-  c.connect().catch(() => {});
-  clients.push(c);
-  return c;
-}
-
-/** A node that can commit and classify retries. */
-const MODERN = { features: ['producer-seq'] };
-
-async function connected(fake: FakeStreamTransport, welcome: Parameters<FakeConn['welcome']>[0] = MODERN): Promise<FakeConn> {
-  const conn = await fake.nextConn();
-  await conn.welcome(welcome);
-  return conn;
-}
-
-function receipt(p: PublishBody, seq: bigint, over: Partial<PubAck> = {}): ServerMsg {
-  return {
-    type: 'pubAck', topicId: 1n, level: AckMode.Committed, cursor: { epoch: EPOCH, seq }, duplicate: false, serverTsMs: 1,
-    uid: { hi: 9n, lo: seq }, producerSeq: p.producerSeq, ...over,
-  };
-}
-const uncertain = (p: PublishBody): ServerMsg => receipt(p, 0n, { cursor: { epoch: 0n, seq: 0n }, uid: undefined, level: AckMode.Accepted, outcome: PublishOutcome.Uncertain });
-const text = (p: PublishBody): unknown => decodePayload(p.contentType ?? 0, p.payload);
-const settle = () => new Promise((r) => setTimeout(r, 30));
-const failure = (p: Promise<unknown>) => p.then(() => { throw new Error('resolved'); }, (e: RealtimeError) => e);
-
-/** What is on disk when the page dies now, without its client getting to clean up. */
-async function crash(c: Realtime, store: TestStore): Promise<TestStore> {
-  const disk = diskStore(store);
-  await c.close();
-  return disk;
-}
 
 afterEach(async () => {
   vi.useRealTimers();
@@ -149,7 +83,6 @@ describe('recoverable publishes', () => {
     expect(f.msg.publish).toMatchObject({ producerId: undefined, producerSeq: undefined });
     conn.reply(f.corr, receipt(f.msg.publish, 1n, { level: AckMode.Accepted, producerSeq: undefined }));
     await expect(sent).resolves.toMatchObject({ level: 'accepted' });
-    await until(() => saved(store).length === 0);
   });
 
   it('reports a failed save and sends nothing', async () => {
@@ -310,16 +243,15 @@ describe('recoverable publishes', () => {
     await expect(sent).resolves.toMatchObject({ id: `${EPOCH}:2` });
   });
 
-  it('takes a committed publish whose receipt is gone as success', async () => {
+  it.each([AckMode.Committed, AckMode.Accepted])('takes a committed publish whose receipt is gone as success (level %i)', async (level) => {
     const fake = new FakeStreamTransport();
     const store = diskStore();
     const c = client(fake, store);
     const conn = await connected(fake);
     const sent = c.topic('chat/1').publish('message', 1);
     const f = await conn.next('publish');
-    conn.reply(f.corr, receipt(f.msg.publish, 0n, { cursor: { epoch: 0n, seq: 0n }, uid: undefined, outcome: PublishOutcome.CommittedReceiptUnavailable }));
+    conn.reply(f.corr, receipt(f.msg.publish, 0n, { cursor: { epoch: 0n, seq: 0n }, uid: undefined, level, outcome: PublishOutcome.CommittedReceiptUnavailable }));
     const r = await sent;
-    expect(r).toMatchObject({ level: 'committed' });
     expect(r.cursor).toBeUndefined();
     await until(() => saved(store).length === 0);
   });
@@ -883,6 +815,91 @@ describe('skipDuplicates', () => {
     done();
     await until(() => sub.cursor?.seq === 1n);
     expect(applied()).toHaveLength(1);
+  });
+
+  /** Writes of the records wait for `open()`; `fail` makes the store refuse them. */
+  function recordStore(from?: ReturnType<typeof diskStore>) {
+    const store = diskStore(from);
+    const { set } = store;
+    const state = { fail: false, writing: 0, most: 0, gate: Promise.resolve(), close: () => {}, open: () => {} };
+    state.close = () => {
+      state.gate = new Promise((r) => (state.open = r));
+    };
+    store.set = async (k, v) => {
+      if (!k.includes('/d/')) return set(k, v);
+      if (state.fail) throw new Error('full');
+      state.most = Math.max(state.most, ++state.writing);
+      await state.gate;
+      state.writing--;
+      return set(k, v);
+    };
+    return { store, state };
+  }
+  const applied = (store: ReturnType<typeof diskStore>) => [...store.map].filter(([k]) => k.includes('/d/')).flatMap(([, v]) => (JSON.parse(v) as [string][]).map(([id]) => id));
+  const savedCursor = (store: ReturnType<typeof diskStore>) => store.map.get(`fw/${DEV_SEGMENT}/alice/c/chat%2F1`)?.trim();
+
+  it('saves the cursor only after the record, and writes one record at a time', async () => {
+    const fake = new FakeStreamTransport();
+    const { store, state } = recordStore();
+    state.close();
+    const c = client(fake, store);
+    const conn = await connected(fake);
+    const got: unknown[] = [];
+    const sub = c.topic('chat/1').subscribe((m) => void got.push(m.data), { skipDuplicates: true });
+    await subscribed(conn);
+    deliver(conn, stored(1n, 'a'), stored(2n, 'b', { idempotencyKey: { hi: 1n, lo: 3n } }), stored(3n, 'a'));
+    await settle();
+    expect([got, savedCursor(store), sub.cursor]).toEqual([['a'], undefined, undefined]);
+    state.open();
+    await until(() => savedCursor(store) === `${EPOCH}:3`);
+    expect(got).toEqual(['a', 'b']);
+    expect(applied(store)).toHaveLength(2);
+    expect(state.most).toBe(1);
+  });
+
+  it('goes on when a record cannot be stored: a copy is then skipped until a reload, and the next record makes up for it', async () => {
+    const fake = new FakeStreamTransport();
+    const { store, state } = recordStore();
+    const c = client(fake, store);
+    const conn = await connected(fake);
+    const got: unknown[] = [];
+    const sub = c.topic('chat/1').subscribe((m) => void got.push(m.data), { skipDuplicates: true });
+    await subscribed(conn);
+    state.fail = true;
+    deliver(conn, stored(1n, 'a'), stored(2n, 'a'));
+    await until(() => savedCursor(store) === `${EPOCH}:2`);
+    expect([got, applied(store)]).toEqual([['a'], []]);
+
+    // At least once, not exactly once: this page knows nothing of the first.
+    const up = new FakeStreamTransport();
+    const other = client(up, diskStore(store));
+    const conn2 = await connected(up);
+    const again: unknown[] = [];
+    other.topic('chat/1').subscribe((m) => void again.push(m.data), { skipDuplicates: true });
+    await subscribed(conn2);
+    deliver(conn2, stored(3n, 'a'));
+    await until(() => again.length === 1);
+
+    state.fail = false;
+    deliver(conn, stored(3n, 'b', { idempotencyKey: { hi: 1n, lo: 3n } }));
+    await until(() => sub.cursor?.seq === 3n);
+    expect(applied(store)).toHaveLength(2);
+  });
+
+  it('leaves no record of an account that was switched away from meanwhile', async () => {
+    const fake = new FakeStreamTransport();
+    const { store, state } = recordStore();
+    const c = client(fake, store);
+    const conn = await connected(fake);
+    c.topic('chat/1').subscribe(() => {}, { skipDuplicates: true });
+    await subscribed(conn);
+    state.close();
+    deliver(conn, stored(1n, 'a'));
+    await until(() => state.writing === 1);
+    await c.updateToken(mintToken('bob'));
+    state.open();
+    await settle();
+    expect([...store.map.keys()].filter((k) => k.includes('/alice/'))).toEqual([]);
   });
 
   it('forgets the oldest past maxEntries', async () => {

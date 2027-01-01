@@ -1,8 +1,9 @@
 import { compactPayload } from '../shared/compact-payload';
 import { Code, codeInfo } from '../shared/codes';
+import { formatCursor, parseCursor } from '../shared/cursor';
 import { RealtimeError, localError } from '../shared/errors';
 import type { Logger } from '../shared/logger';
-import { FlowAction, type Limits, type PubAck, type PublishBody, PublishOutcome } from '../transport';
+import { AckMode, FlowAction, type Limits, type PubAck, type PublishBody, PublishOutcome } from '../transport';
 import { Backoff } from './backoff';
 import { Pacer } from './pacer';
 import type { Outbox, OutboxItem } from './outbox';
@@ -49,6 +50,17 @@ interface Recoverable {
   waited: boolean;
   /** Left in the store for a later page or sign-in. */
   left?: boolean;
+  /** Its answer tells about others of `accepted` too. */
+  asksForOthers?: boolean;
+}
+
+/** A publish the node accepted but did not commit: its copy stays a little longer. */
+interface Accepted {
+  readonly item: SavedPublish;
+  readonly order: number;
+  readonly bytes: number;
+  /** A later one of its topic, under way to ask whether the node still has them. */
+  askedBy?: OutboundPublish;
 }
 
 /** What goes on the wire: the producer sequence only to a node that may use it, and that has something to classify. */
@@ -67,6 +79,8 @@ export interface PublishSink {
   refusal(): RealtimeError | undefined;
   /** The current session's limits. */
   limits?(): Limits;
+  /** When the node was last heard on the connection that took the publishes; undefined where each request can reach another node. */
+  heardAt?(): number | undefined;
 }
 
 export interface PublishQueueOptions {
@@ -95,6 +109,20 @@ const THROTTLE_MAX_MS = 1_000;
 const MAX_RECOVERABLE_INFLIGHT = 128;
 /** A recoverable publish is not sent in the last part of its window: it could arrive after it. */
 const SEND_MARGIN_MS = 30_000;
+/**
+ * A node that only says `Accepted` writes the event to disk a moment later,
+ * and a crash before that loses it. One that still runs, or still has the
+ * event, this long after is taken to have written it.
+ */
+const ACCEPTED_HOLD_MS = 10_000;
+/**
+ * A crash loses the last events a node accepted. So the last ones of a topic,
+ * this many or those of this long, are asked about one by one, in order. Of
+ * the others, only the newest: a node that still has it has those before it
+ * too, and asking about all would use up the topic's rate at every reconnect.
+ */
+const ASK_EACH_LAST = 8;
+const ASK_EACH_LAST_MS = 250;
 
 /** Whether a failed attempt may have published the event (`unknown`), did not (`refused`), or never will (`final`). */
 function attemptResult(err: RealtimeError): 'unknown' | 'refused' | 'final' {
@@ -150,6 +178,11 @@ export class PublishQueue {
   private readonly sent = new Set<OutboundPublish>();
   /** Topics the node refused for their rate: up to this order, one publish at a time. */
   private readonly oneByOne = new Map<string, number>();
+  /** Accepted, not known to be on the node's disk. A node that may have restarted since is asked again. */
+  private readonly accepted = new Map<string, Accepted>();
+  private acceptedBytes = 0;
+  private acceptedTimer?: ReturnType<typeof setTimeout>;
+  private askAgain = false;
   /** Of the current session; only recoverable publishes wait for it. */
   private pacer?: Pacer;
   private paceTimer?: ReturnType<typeof setTimeout>;
@@ -203,14 +236,18 @@ export class PublishQueue {
    * its copy until its outcome is known. `fresh`: its idempotency key was
    * never sent before. `onSaved` is called once the copy is in the store.
    */
-  submitRecoverable(topic: string, body: PublishBody, opts: { signal?: AbortSignal; fresh: boolean; onSaved?: () => void }): Promise<PubAck | undefined> {
+  submitRecoverable(
+    topic: string,
+    body: PublishBody,
+    opts: { signal?: AbortSignal; fresh: boolean; replaces?: string; onSaved?: () => void },
+  ): Promise<PubAck | undefined> {
     const outbox = this.opts.saved!;
     const { signal } = opts;
     const refused = this.closedWith ?? (signal?.aborted ? localError(Code.Aborted, 'publish aborted') : this.refuseRecoverable());
     if (refused) return Promise.reject(refused);
     const sized = this.sized(topic, body);
     // One that replaces an unresolved publish adds nothing.
-    if (this.overBudget(sized.bytes, outbox.unresolvedCount - (opts.onSaved ? 1 : 0))) {
+    if (this.overBudget(sized.bytes, outbox.unresolvedCount - (opts.replaces ? 1 : 0))) {
       return Promise.reject(localError(Code.QueueFull, 'pending publish budget exceeded'));
     }
     const createdAt = Date.now();
@@ -227,15 +264,11 @@ export class PublishQueue {
         e.onAbort = () => this.abortRecoverable(e);
         signal.addEventListener('abort', e.onAbort, { once: true });
       }
-      outbox.save(topic, p.body, createdAt, () => p.state === 'saving').then(
+      const fate = () => (p.state === 'saving' ? 'wanted' : p.recoverable!.left ? 'left' : 'dropped');
+      outbox.save(topic, p.body, createdAt, fate, opts.replaces).then(
         (item) => {
           if (!item) return;
           p.recoverable!.item = item;
-          if (p.state !== 'saving') {
-            // Given up while it was being saved.
-            if (!p.recoverable!.left) outbox.remove(item);
-            return;
-          }
           p.body = item.body;
           opts.onSaved?.();
           this.ready(p);
@@ -248,17 +281,29 @@ export class PublishQueue {
   /** Takes over publishes an earlier page saved. They go before everything new. */
   restoreSaved(items: readonly SavedPublish[]): void {
     for (const item of items) {
-      const { body, bytes } = this.sized(item.topic, item.body);
-      const p: OutboundPublish = {
-        id: ++this.seq, topic: item.topic, body, wantsAck: true, createdAt: item.createdAt, state: 'queued', attempts: 0, rateLimited: 0,
-        recoverable: { order: ++this.restoredOrder, item, maybeSent: true, plain: false, waited: false },
-      };
+      const order = ++this.restoredOrder;
+      if (item.accepted) {
+        this.holdAccepted(item, order, this.sized(item.topic, item.body).bytes);
+        this.askAgain = true;
+        continue;
+      }
       // The first goes alone: the page that left them may have used up the topic's rate.
-      if (!this.oneByOne.has(p.topic)) this.oneByOne.set(p.topic, p.recoverable!.order);
-      this.track(p, bytes, () => {}, () => {}, this.opts.saved!.remainingMs(item));
-      this.queue.push(p);
+      if (!this.oneByOne.has(item.topic)) this.oneByOne.set(item.topic, order);
+      this.queueSaved(item, order);
     }
     this.scheduleFlush();
+  }
+
+  /** Queues a saved publish that an attempt may have delivered and no caller waits for. */
+  private queueSaved(item: SavedPublish, order: number): OutboundPublish {
+    const { body, bytes } = this.sized(item.topic, item.body);
+    const p: OutboundPublish = {
+      id: ++this.seq, topic: item.topic, body, wantsAck: true, createdAt: item.createdAt, state: 'queued', attempts: 0, rateLimited: 0,
+      recoverable: { order, item, maybeSent: true, plain: false, waited: false },
+    };
+    this.track(p, bytes, () => {}, () => {}, this.opts.saved!.remainingMs(item));
+    this.queue.push(p);
+    return p;
   }
 
   private refuseRecoverable(): RealtimeError | undefined {
@@ -291,6 +336,8 @@ export class PublishQueue {
   /** Its window is over: it is never sent again. */
   private expire(p: OutboundPublish): void {
     const r = p.recoverable!;
+    // The node had it.
+    if (r.item?.accepted) return this.settle(p, undefined);
     const maybe = r.maybeSent || p.state === 'inflight';
     const err = maybe
       ? localError(Code.OutcomeUnknown, 'no answer from the node in time; the event may have been published')
@@ -334,14 +381,19 @@ export class PublishQueue {
       this.failed(p, localError(Code.Internal, 'the receipt is for another publish'));
       return;
     }
-    if (ack.outcome !== PublishOutcome.Uncertain) {
+    const outcome = ack.outcome ?? PublishOutcome.Unspecified;
+    const committed = outcome === PublishOutcome.CommittedReceiptUnavailable || ack.level === AckMode.Committed;
+    if (committed || outcome === PublishOutcome.Unspecified) {
       const { topic } = p;
-      const waited = r.waited;
-      this.settle(p, ack);
+      const { waited } = r;
+      if (r.asksForOthers && ack.duplicate) this.stillThere(p);
+      if (committed) this.settle(p, ack);
+      else this.settleAccepted(p, ack);
       if (!waited) this.opts.onSavedSettled?.(topic);
       return;
     }
-    if (r.maybeSent || r.plain) {
+    // Uncertain, or an outcome this version does not know: no proof of anything.
+    if (r.maybeSent || r.plain || outcome !== PublishOutcome.Uncertain) {
       this.unresolved(p, 'uncertain', true, localError(Code.OutcomeUnknown, 'the node cannot tell whether it has the event'));
       return;
     }
@@ -350,11 +402,124 @@ export class PublishQueue {
     this.requeue(p);
   }
 
+  /**
+   * The node took the publish and did not say that it is on disk: an older
+   * one, or one without storage that can commit. The caller has its receipt;
+   * the copy goes once a crash of the node can't have lost the event.
+   */
+  private settleAccepted(p: OutboundPublish, ack: PubAck): void {
+    const r = p.recoverable!;
+    const now = Date.now();
+    // A repeated receipt is about the event of the first one. Otherwise the node had lost that and stored it again.
+    const at = Math.min((ack.duplicate && r.item!.accepted?.at) || now, now);
+    if (now - at >= ACCEPTED_HOLD_MS) return this.settle(p, ack);
+    const e = this.finish(p, true);
+    if (!e) return;
+    this.holdAccepted(this.opts.saved!.keepAccepted(r.item!, { at, cursor: formatCursor(ack.cursor) }), r.order, e.bytes);
+    e.resolve(ack);
+  }
+
+  private holdAccepted(item: SavedPublish, order: number, bytes: number): void {
+    this.accepted.set(item.key, { item, order, bytes });
+    this.acceptedBytes += bytes;
+    this.reviewIn(ACCEPTED_HOLD_MS);
+  }
+
+  private reviewIn(ms: number): void {
+    if (this.accepted.size > 0) this.acceptedTimer ??= setTimeout(() => this.reviewAccepted(), ms);
+  }
+
+  private unhold(a: Accepted): void {
+    if (this.accepted.delete(a.item.key)) this.acceptedBytes -= a.bytes;
+  }
+
+  /** Lets go of copies whose event the node had time to write, and asks about them where that can't be told. */
+  private reviewAccepted(): void {
+    this.acceptedTimer = undefined;
+    // A lost connection: the next one is asked about all of them.
+    if (this.askAgain || this.accepted.size === 0) return;
+    const heard = this.sink.heardAt?.();
+    const upTo = (heard ?? Date.now()) - ACCEPTED_HOLD_MS;
+    const due: Accepted[] = [];
+    for (const a of [...this.accepted.values()]) {
+      if (a.askedBy) continue;
+      // Too late to ask, or the clock was set back.
+      if (this.opts.saved!.remainingMs(a.item) <= 0) this.letGoAccepted(a);
+      else if (a.item.accepted!.at <= upTo) {
+        if (heard === undefined) due.push(a);
+        else this.letGoAccepted(a);
+      }
+    }
+    this.askAbout(due, false);
+    this.reviewIn(ACCEPTED_HOLD_MS / 4);
+    if (this.queue.length > 0) this.scheduleFlush();
+  }
+
+  private letGoAccepted(a: Accepted): void {
+    this.unhold(a);
+    this.opts.saved!.remove(a.item);
+  }
+
+  /** Sends accepted publishes again, which the node answers with their first receipts if it still has them. */
+  private askAbout(list: Accepted[], first: boolean): void {
+    // Positions compare within one epoch of a topic.
+    const groups = new Map<string, { seq: bigint; a: Accepted }[]>();
+    const ask = (a: Accepted) => {
+      this.unhold(a);
+      return this.queueSaved(a.item, a.order);
+    };
+    for (const a of list) {
+      const at = parseCursor(a.item.accepted!.cursor);
+      if (!at?.seq) {
+        ask(a);
+        continue;
+      }
+      const key = `${at.epoch} ${a.item.topic}`;
+      const group = groups.get(key);
+      if (group) group.push({ seq: at.seq, a });
+      else groups.set(key, [{ seq: at.seq, a }]);
+    }
+    for (const group of groups.values()) {
+      group.sort((x, y) => (x.seq < y.seq ? -1 : 1));
+      const recent = group[group.length - 1]!.a.item.accepted!.at - ASK_EACH_LAST_MS;
+      let n = group.length - 1;
+      while (n >= 0 && (n >= group.length - ASK_EACH_LAST || group[n]!.a.item.accepted!.at > recent)) n--;
+      for (const { a } of group.slice(n + 1)) ask(a);
+      if (n < 0) continue;
+      const newest = group[n]!.a;
+      const p = ask(newest);
+      p.recoverable!.asksForOthers = true;
+      for (const { a } of group.slice(0, n)) a.askedBy = p;
+      // The rest waits for the answer: if they were lost, they go first.
+      if (first) this.oneByOne.set(p.topic, Math.max(newest.order, this.oneByOne.get(p.topic) ?? -Infinity));
+    }
+  }
+
+  /** The node still has the event of `p`, and so those before it. */
+  private stillThere(p: OutboundPublish): void {
+    for (const a of [...this.accepted.values()]) {
+      if (a.askedBy !== p) continue;
+      a.askedBy = undefined;
+      if (Date.now() - a.item.accepted!.at >= ACCEPTED_HOLD_MS) this.letGoAccepted(a);
+    }
+  }
+
+  /** `p` ended without showing that the node still has the events before it: each is sent again. */
+  private askEach(p: OutboundPublish): void {
+    for (const a of [...this.accepted.values()]) {
+      if (a.askedBy !== p) continue;
+      this.unhold(a);
+      this.queueSaved(this.opts.saved!.keepAccepted(a.item, { at: a.item.accepted!.at }), a.order);
+    }
+  }
+
   private failedRecoverable(p: OutboundPublish, err: RealtimeError): void {
     const r = p.recoverable!;
     const e = this.entries.get(p.id)!;
     const result = attemptResult(err);
     if (result === 'final') {
+      // It is no longer allowed or no longer fits. The node had it.
+      if (r.item?.accepted) return this.settle(p, undefined);
       const maybe = r.maybeSent;
       if (r.waited && !maybe) this.fail(p, err.withTopic(p.topic));
       else this.unresolved(p, 'rejected', maybe, err);
@@ -525,7 +690,16 @@ export class PublishQueue {
   }
 
   private overBudget(bytes: number, others = 0): boolean {
-    return this.entries.size + others >= (this.opts.maxPending ?? 1_000) || this.pendingBytes + bytes > (this.opts.maxPendingBytes ?? 8 * 1024 * 1024);
+    const over = () =>
+      this.entries.size + this.accepted.size + others >= (this.opts.maxPending ?? 1_000) ||
+      this.pendingBytes + this.acceptedBytes + bytes > (this.opts.maxPendingBytes ?? 8 * 1024 * 1024);
+    // What the node already has makes room for what it does not, the oldest first.
+    while (over()) {
+      const [oldest] = this.accepted.values();
+      if (!oldest) return true;
+      this.letGoAccepted(oldest);
+    }
+    return false;
   }
 
   /** Publishes not sent yet: queued, or waiting to be retried. */
@@ -536,6 +710,11 @@ export class PublishQueue {
   /** Sends whatever is queued, if a session can take it and the node lets it. */
   flush(): void {
     this.flushScheduled = false;
+    if (this.askAgain && this.sink.canSend()) {
+      this.askAgain = false;
+      this.askAbout([...this.accepted.values()], true);
+      this.reviewIn(ACCEPTED_HOLD_MS);
+    }
     if (this.queue.length === 0 || !this.sink.canSend() || this.flowState === 'paused') return;
     if (this.flowState === 'throttled') {
       const wait = this.nextSendAt - Date.now();
@@ -687,6 +866,14 @@ export class PublishQueue {
     const fireAndForget = inflight.filter((p) => !p.wantsAck);
     for (const p of fireAndForget) this.settle(p, undefined);
     this.queue.unshift(...inflight.filter((p) => p.wantsAck));
+    // Questions about accepted publishes are for the next connection, and take no place of an unsent one until then.
+    for (const a of this.accepted.values()) a.askedBy = undefined;
+    for (const { p } of [...this.entries.values()]) {
+      if (!p.recoverable?.item?.accepted) continue;
+      const e = this.finish(p, true)!;
+      this.holdAccepted(p.recoverable.item, p.recoverable.order, e.bytes);
+    }
+    this.askAgain = this.accepted.size > 0;
     this.setFlow('normal', 0);
   }
 
@@ -706,14 +893,22 @@ export class PublishQueue {
 
   /** Rejects every pending publish, leaving the saved copies of recoverable ones in the store. */
   letGo(err: RealtimeError): void {
-    for (const e of [...this.entries.values()]) {
-      if (!e.p.recoverable) this.fail(e.p, err);
-      else {
-        e.p.recoverable.left = true;
-        this.finish(e.p, true)?.reject(err);
-      }
-    }
+    this.rejectAll(err);
+    this.letGoSaved(err);
     this.queue.length = 0;
+  }
+
+  /** Rejects the recoverable publishes and leaves their copies in the store. */
+  letGoSaved(err: RealtimeError): void {
+    this.accepted.clear();
+    this.acceptedBytes = 0;
+    clearTimeout(this.acceptedTimer);
+    this.acceptedTimer = undefined;
+    for (const e of [...this.entries.values()]) {
+      if (!e.p.recoverable) continue;
+      e.p.recoverable.left = true;
+      this.finish(e.p, true)?.reject(err);
+    }
   }
 
   /**
@@ -762,6 +957,7 @@ export class PublishQueue {
     if (p.recoverable) {
       this.held.delete(p);
       if (p.recoverable.item && !keepCopy) this.opts.saved!.remove(p.recoverable.item);
+      if (p.recoverable.asksForOthers) this.askEach(p);
       // Others of the topic, or beyond the in-flight limit, may have waited for it.
       if (this.queue.length > 0) this.scheduleFlush();
     }

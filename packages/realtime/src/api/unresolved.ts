@@ -56,10 +56,9 @@ export class UnresolvedPublishes implements LiveView<readonly UnresolvedPublish[
         let replaced = false;
         const onSaved = () => {
           replaced = true;
-          this.engine.saved?.remove(p);
         };
         try {
-          const ack = await this.engine.publish(topic, again, true, { fresh: true, onSaved });
+          const ack = await this.engine.publish(topic, again, true, { fresh: true, replaces: p.key, onSaved });
           return toReceipt(topic, 'stream', ack!);
         } finally {
           taken = replaced;

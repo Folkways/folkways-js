@@ -82,18 +82,82 @@ describe('adapters', () => {
     expect(await fileStore(d).get('fw/s/u/o/1-k')).toBe('kept');
   });
 
-  it('reports an IndexedDB write that fails at the commit', async () => {
-    const s = indexedDbStore('quota', { indexedDB: new IDBFactory(), IDBKeyRange });
-    await s.set('fw/x', '1');
-    const { put } = IDBObjectStore.prototype;
-    const full = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
-      const req = put.call(this, value, key);
-      req.addEventListener('success', () => this.transaction.abort());
-      return req;
+  describe('indexedDbStore', () => {
+    const setup = () => {
+      const impl = { indexedDB: new IDBFactory(), IDBKeyRange };
+      return { impl, s: indexedDbStore('t', impl) };
+    };
+    /** Has the browser abort the transaction after its request succeeded, as when the quota is used up at the commit. */
+    const abortAtCommit = (method: 'put' | 'delete') => {
+      const original = IDBObjectStore.prototype[method] as (...a: unknown[]) => IDBRequest;
+      return vi.spyOn(IDBObjectStore.prototype, method).mockImplementation(function (this: IDBObjectStore, ...args: unknown[]) {
+        const req = original.apply(this, args);
+        req.addEventListener('success', () => this.transaction.abort());
+        return req as never;
+      });
+    };
+
+    it.each([
+      ['set', 'put', (s: Store) => s.set('fw/x', '2')],
+      ['delete', 'delete', (s: Store) => s.delete('fw/x')],
+      ['clear', 'delete', (s: Store) => s.clear('fw/')],
+    ] as const)('reports a %s that fails at the commit, and works again after it', async (_n, method, op) => {
+      const { s } = setup();
+      await s.set('fw/x', '1');
+      const broken = abortAtCommit(method);
+      await expect(op(s)).rejects.toThrow();
+      broken.mockRestore();
+      expect(await s.get('fw/x')).toBe('1');
+      await op(s);
+      expect(await s.get('fw/x')).not.toBe('1');
     });
-    await expect(s.set('fw/x', '2')).rejects.toThrow();
-    full.mockRestore();
-    expect(await s.get('fw/x')).toBe('1');
+
+    it('keeps writes that are under way at the same time apart: one that fails takes no other with it', async () => {
+      const { s } = setup();
+      const { put } = IDBObjectStore.prototype;
+      const broken = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+        const req = put.call(this, value, key);
+        if (key === 'k/7') req.addEventListener('success', () => this.transaction.abort());
+        return req;
+      });
+      const done = await Promise.allSettled([...Array(20).keys()].map((i) => s.set(`k/${i}`, String(i))));
+      broken.mockRestore();
+      expect(done.flatMap((d, i) => (d.status === 'rejected' ? [i] : []))).toEqual([7]);
+      expect(await s.keys('k/')).toHaveLength(19);
+    });
+
+    it('opens the database again after the browser closed it', async () => {
+      const { impl, s } = setup();
+      const opened: IDBDatabase[] = [];
+      const { open } = impl.indexedDB;
+      impl.indexedDB.open = (...a) => {
+        const req = open.apply(impl.indexedDB, a);
+        req.addEventListener('success', () => opened.push(req.result));
+        return req;
+      };
+      await s.set('fw/x', '1');
+      const [db] = opened;
+      db!.close();
+      await expect(s.set('fw/x', '2')).rejects.toThrow();
+      db!.onclose!(new Event('close'));
+      await s.set('fw/x', '3');
+      expect(await s.get('fw/x')).toBe('3');
+      expect(opened).toHaveLength(2);
+    });
+
+    it('tries again after the database could not be opened', async () => {
+      const { impl, s } = setup();
+      const { open } = impl.indexedDB;
+      impl.indexedDB.open = () => {
+        const req = { error: new DOMException('no', 'UnknownError') } as unknown as IDBOpenDBRequest;
+        queueMicrotask(() => req.onerror!(new Event('error')));
+        return req;
+      };
+      await expect(s.set('fw/x', '1')).rejects.toThrow();
+      impl.indexedDB.open = open;
+      await s.set('fw/x', '1');
+      expect(await s.get('fw/x')).toBe('1');
+    });
   });
 
   it('explains when IndexedDB is missing', () => {

@@ -140,6 +140,8 @@ export interface PublishContext {
   signal?: AbortSignal;
   /** The idempotency key is new: no attempt used it yet. */
   fresh?: boolean;
+  /** The key of the unresolved publish it takes the place of. */
+  replaces?: string;
   /** A recoverable publish is in the store. */
   onSaved?: () => void;
 }
@@ -237,6 +239,7 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
         canSend: () => !this.changingIdentity && this.stateValue === 'connected' && !!this.session,
         send: (items) => this.session?.sendPublishes(items),
         limits: () => this.limits,
+        heardAt: () => this.session?.heardAt,
         refusal: () => {
           if (this.changingIdentity) return localError(Code.IdentityChanged, 'identity changing');
           if (this.stateValue === 'failed') return this.fatalError;
@@ -426,6 +429,8 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
     const sameIdentity = !info || info.anonymous || claims.sub === undefined || claims.sub === previous;
     if (sameIdentity) {
       if (info?.anonymous && claims.sub) this.resume.clear();
+      // Nobody is connected yet: what is published from here on is the new account's.
+      if (!info && this.saved) this.scopeFromToken(token);
       if (this.opening) {
         this.switching = true;
         this.opening.close(Code.Ok, 'token updated during handshake');
@@ -525,6 +530,10 @@ export class Engine extends Emitter<EngineEvents> implements SessionHost {
 
   private setScope(prefix: string): void {
     this.store.setScope(prefix);
+    if (this.saved?.prefix !== undefined && this.saved.prefix !== prefix) {
+      // The token was for another account before the first connection: what that one published waits for its return.
+      this.publishes.letGoSaved(localError(Code.IdentityChanged, 'the token is for another identity'));
+    }
     this.saved?.setScope(prefix);
   }
 

@@ -131,6 +131,8 @@ export class AppliedEvents {
     if (this.prefix === undefined || this.prefix !== this.store.prefix) return;
     try {
       await this.store.store.set(this.prefix + block.key, JSON.stringify(block.events));
+      // Or while it was written, after the rest was wiped.
+      if (this.prefix !== this.store.prefix) await this.store.store.delete(this.prefix + block.key);
     } catch (err) {
       this.log.warn('an applied event could not be recorded; it may be handled twice', { topic: this.topic, err });
     }

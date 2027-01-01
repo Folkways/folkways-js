@@ -108,10 +108,12 @@ export interface RealtimeOptions {
    *
    * `recoverable: true` makes every `stream` publish recoverable; it needs a
    * persistent `store` and a signed-in identity. A publish is then saved
-   * before it is sent, and fails with `StoreFailed`, unsent, if it can't be.
-   * Its copy stays until the node answers, with a `committed` receipt where
-   * the node can give one, and is sent again after a reload, before anything
-   * new. `publishTimeoutMs` and `publishRetries` don't end it: the promise
+   * before it is sent, and fails with `StoreFailed`, unsent, if it can't be,
+   * or if the browser can't tell which tab owns the copies (it needs Web
+   * Locks: HTTPS or localhost). The copy stays until the node confirms a
+   * `committed` event, and is sent again after a reload, before anything new.
+   * A node that only answers `accepted` is asked again, under the same key,
+   * if it may have crashed before it wrote the event. `publishTimeoutMs` and `publishRetries` don't end it: the promise
    * settles when the outcome is known or `maxAgeMs` is over. What can't be
    * settled safely is kept in `client.unresolvedPublishes` for the app.
    */

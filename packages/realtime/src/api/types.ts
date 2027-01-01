@@ -305,9 +305,10 @@ export interface SubscribeOptions<E extends string = string> {
    * Skips a stream event this consumer already handled, when it was stored
    * twice because its publisher retried after a node crash. What was handled
    * is recorded in the local store after the handler settles and before the
-   * cursor is saved; the cursor moves past skipped events. An app that dies
-   * between the two sees the event again, so for effects that must happen
-   * exactly once, save `message.logicalId` together with the effect instead.
+   * cursor is saved; the cursor moves past skipped events. This is not
+   * exactly-once processing: an app that dies between the two, or whose store
+   * refuses the record, can see the event again after a reload. For effects
+   * that must happen once, save `message.logicalId` together with the effect.
    * Needs a node that sends `logicalId`; does nothing with older ones.
    */
   skipDuplicates?: boolean | SkipDuplicatesOptions;
