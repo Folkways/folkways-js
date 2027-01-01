@@ -359,6 +359,7 @@ function decodeServerBody(f: fb.ServerFrame, total: number): ServerMsg {
         snapshotFollows: b.snapshotFollows(),
         deliveries: decodeDeliveries(b.deliveriesLength(), (i) => b.deliveries(i), total),
         stateLatest: cursorOf(b.stateLatest()),
+        epoch: b.epoch(),
       };
     }
     case B.Gap: {
@@ -371,6 +372,7 @@ function decodeServerBody(f: fb.ServerFrame, total: number): ServerMsg {
         oldest: cursorOf(b.oldest()),
         latest: cursorOf(b.latest()),
         resumed: b.resumed(),
+        epoch: b.epoch(),
       };
     }
     case B.Flow: {

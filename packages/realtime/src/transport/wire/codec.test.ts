@@ -139,6 +139,7 @@ describe('server packets', () => {
       snapshotFollows: false,
       deliveries: [DeliveryClass.Durable, DeliveryClass.LastValue, DeliveryClass.Ephemeral],
       stateLatest: { epoch: BIG, seq: 41n },
+      epoch: BIG,
     },
     {
       type: 'gap',
@@ -147,7 +148,7 @@ describe('server packets', () => {
       requested: { epoch: 1n, seq: 2n },
       oldest: undefined,
       latest: { epoch: 1n, seq: 9n },
-      resumed: true,
+      resumed: true, epoch: 9n,
     },
     { type: 'flow', action: 1, retryAfterMs: 5, topicId: 3n },
     { type: 'pollEnd', timedOut: true, more: false },

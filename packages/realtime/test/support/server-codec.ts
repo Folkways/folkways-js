@@ -166,6 +166,7 @@ function body(b: B, m: ServerMsg): [fb.ServerBody, number] {
       fb.SubAck.addSnapshotFollows(b, m.snapshotFollows);
       if (deliveries) fb.SubAck.addDeliveries(b, deliveries);
       cursorField(b, fb.SubAck.addStateLatest, m.stateLatest);
+      fb.SubAck.addEpoch(b, m.epoch ?? 0n);
       return [S.SubAck, fb.SubAck.endSubAck(b)];
     }
     case 'gap':
@@ -176,6 +177,7 @@ function body(b: B, m: ServerMsg): [fb.ServerBody, number] {
       cursorField(b, fb.Gap.addOldest, m.oldest);
       cursorField(b, fb.Gap.addLatest, m.latest);
       fb.Gap.addResumed(b, m.resumed);
+      fb.Gap.addEpoch(b, m.epoch ?? 0n);
       return [S.Gap, fb.Gap.endGap(b)];
     case 'flow':
       return [S.Flow, fb.Flow.createFlow(b, m.action, m.retryAfterMs, m.topicId)];
