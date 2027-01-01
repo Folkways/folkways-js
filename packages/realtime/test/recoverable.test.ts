@@ -817,6 +817,53 @@ describe('skipDuplicates', () => {
     expect(applied()).toHaveLength(1);
   });
 
+  it.each([
+    ['throws', () => { throw new Error('no'); }],
+    ['rejects', async () => Promise.reject(new Error('no'))],
+  ])('hands the next copy to a handler that %s, and records the event once it succeeded', async (_n, fail) => {
+    const fake = new FakeStreamTransport();
+    const store = diskStore();
+    const c = client(fake, store);
+    const conn = await connected(fake);
+    const got: unknown[] = [];
+    const errors: unknown[] = [];
+    const sub = c.topic('chat/1').subscribe((m) => {
+      got.push([m.data, m.cursor!.seq]);
+      if (got.length === 1) return fail();
+    }, { skipDuplicates: true });
+    sub.on('error', (e) => errors.push(e.message));
+    await subscribed(conn);
+    const applied = () => [...store.map.keys()].filter((k) => k.includes('/d/')).length;
+    deliver(conn, stored(1n, 'a'));
+    await until(() => sub.cursor?.seq === 1n);
+    await settle();
+    expect([errors, applied()]).toEqual([['no'], 0]);
+    deliver(conn, stored(2n, 'a'));
+    await until(() => sub.cursor?.seq === 2n);
+    expect(applied()).toBe(1);
+    deliver(conn, stored(3n, 'a'));
+    await until(() => sub.cursor?.seq === 3n);
+    expect(got).toEqual([['a', 1n], ['a', 2n]]);
+    expect(errors).toEqual(['no']);
+  });
+
+  it('counts an event as handled once listeners and iterators have it, when there is no handler', async () => {
+    const fake = new FakeStreamTransport();
+    const store = diskStore();
+    const c = client(fake, store);
+    const conn = await connected(fake);
+    const sub = c.topic('chat/1').subscribe({ skipDuplicates: true });
+    const heard: unknown[] = [];
+    const read: unknown[] = [];
+    sub.on('message', (m) => heard.push(m.data));
+    void (async () => { for await (const m of sub) read.push(m.data); })();
+    await subscribed(conn);
+    deliver(conn, stored(1n, 'a'), stored(2n, 'a'));
+    await until(() => sub.cursor?.seq === 2n);
+    await settle();
+    expect([heard, read]).toEqual([['a'], ['a']]);
+  });
+
   /** Writes of the records wait for `open()`; `fail` makes the store refuse them. */
   function recordStore(from?: ReturnType<typeof diskStore>) {
     const store = diskStore(from);

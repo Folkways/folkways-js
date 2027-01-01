@@ -143,9 +143,10 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
         return;
       }
     }
-    await this.deliver(m);
+    const handled = await this.deliver(m);
     if (this.isTerminal()) return;
-    if (applied) {
+    // Not recorded when the handler failed: another copy is another try.
+    if (applied && handled) {
       await applied.add(d.event);
       if (this.isTerminal()) return;
     }
@@ -209,14 +210,16 @@ export class Subscription<M extends Message = Message> extends Emitter<Subscript
     return !this.events || this.events.has(d.event.name ?? '');
   }
 
-  private async deliver(m: M): Promise<void> {
-    if (!this.handler) return;
+  /** Whether the event is handled: false when the handler failed. Without one it is, by handing it to listeners and iterators. */
+  private async deliver(m: M): Promise<boolean> {
     try {
-      await this.handler(m);
+      await this.handler?.(m);
+      return true;
     } catch (err) {
-      if (this.isTerminal()) return;
+      if (this.isTerminal()) return false;
       if (this.listenerCount('error') > 0) this.emit('error', err as Error);
       else this.engine.log.error('message handler threw', { topic: this.topic, err });
+      return false;
     }
   }
 

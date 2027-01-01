@@ -173,7 +173,7 @@ reliable.unresolvedPublishes.subscribe(() => {
 
 Recoverable publishes need a persistent store and a signed-in identity. The store adapters survive a reload or an app crash; a power cut can still lose the last writes. KV events and signals are not affected by the option.
 
-When a node crashes, an event may reach subscribers, get lost and arrive again under a new cursor once its publisher retries. Both copies have the same `message.logicalId`. Pass `skipDuplicates: true` to `subscribe()` to have the SDK remember what your handler processed and skip the copy. This is not exactly-once processing: if the app dies between handling an event and recording it, or the store can't take the record, your handler can get an event again after a reload. For effects that must happen exactly once, save `logicalId` together with the effect.
+When a node crashes, an event may reach subscribers, get lost and arrive again under a new cursor once its publisher retries. Both copies have the same `message.logicalId`. Pass `skipDuplicates: true` to `subscribe()` to have the SDK remember what your handler processed and skip the copy. If your handler throws, the event isn't remembered, so the copy reaches it again; the SDK doesn't repeat an event by itself. This is not exactly-once processing: if the app dies between handling an event and recording it, or the store can't take the record, your handler can get an event again after a reload. For effects that must happen exactly once, save `logicalId` together with the effect.
 
 ## Delivery types
 
