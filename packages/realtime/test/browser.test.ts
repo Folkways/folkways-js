@@ -198,10 +198,11 @@ describe.runIf(name)(`recoverable publishes in ${name}`, () => {
 
   it('refuses a publish that the full disk cannot take, sends nothing, and goes on once there is room', async () => {
     const token = mintToken('alice');
-    const t = await tab();
+    // Chrome keeps the free space of a site that stored something for up to 30 seconds, so this takes one that has not.
+    const t = await browser.open(origin.replace('localhost', '127.0.0.1'));
     await t.quota(20 << 20);
     const full = await t.run(`${SETUP}
-      // Browsers compress what they store, and the quota counts what is left.
+      // Noise, as a browser may compress what it stores.
       let noise = '';
       while (noise.length < 4 << 20) noise += btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(3000))));
       let n = 0;
