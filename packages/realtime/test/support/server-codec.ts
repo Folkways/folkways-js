@@ -143,8 +143,7 @@ function body(b: B, m: ServerMsg): [fb.ServerBody, number] {
     case 'tokenExpiring':
       return [S.TokenExpiring, fb.TokenExpiring.createTokenExpiring(b, BigInt(m.expiresAtMs))];
     case 'opOk':
-      fb.OpOk.startOpOk(b);
-      return [S.OpOk, fb.OpOk.endOpOk(b)];
+      return [S.OpOk, fb.OpOk.createOpOk(b, m.resumeToken?.length ? fb.OpOk.createResumeTokenVector(b, m.resumeToken) : 0)];
     case 'opError':
       return [S.OpError, fb.OpError.createOpError(b, m.code, b.createString(m.message), m.retryAfterMs, m.topicId)];
     case 'pubAck':

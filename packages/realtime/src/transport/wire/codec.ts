@@ -330,8 +330,11 @@ function decodeServerBody(f: fb.ServerFrame, total: number): ServerMsg {
       const b = f.body(new fb.TokenExpiring()) as fb.TokenExpiring;
       return { type: 'tokenExpiring', expiresAtMs: ms(b.expiresAtMs()) };
     }
-    case B.OpOk:
-      return { type: 'opOk' };
+    case B.OpOk: {
+      const b = f.body(new fb.OpOk()) as fb.OpOk;
+      checkLen(b.resumeTokenLength(), 1, total);
+      return { type: 'opOk', resumeToken: b.resumeTokenArray() ?? undefined };
+    }
     case B.OpError: {
       const b = f.body(new fb.OpError()) as fb.OpError;
       return {

@@ -312,7 +312,8 @@ export type ServerMsg =
   | { readonly type: 'extension'; readonly code: number; readonly contentType: number; readonly data: Uint8Array }
   | ({ readonly type: 'welcome' } & Welcome)
   | { readonly type: 'tokenExpiring'; readonly expiresAtMs: number }
-  | { readonly type: 'opOk' }
+  /** `resumeToken` only in the answer to `reauth`, from a node that can resume the session with the new token. */
+  | { readonly type: 'opOk'; readonly resumeToken?: Uint8Array }
   | {
       readonly type: 'opError';
       readonly code: number;
