@@ -131,6 +131,113 @@ describe('WebSocket session resume', () => {
     } finally { clock.mockRestore(); }
   });
 
+  it('resumes with the renewed token once the original one has expired, when the node sends a credential for it', async () => {
+    const now = Date.now();
+    let time = now;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => time);
+    try {
+      const original = mintToken('alice', { ttlSecs: 120 }), renewed = mintToken('alice', { ttlSecs: 900 });
+      const renewedTicket = Uint8Array.of(83, 2, 9);
+      const fake = new FakeStreamTransport(), c = client(fake, { token: original });
+      const a = await fake.nextConn();
+      await a.welcome({ sessionId, resumeToken: ticket, expiresAtMs: now + 120_000 });
+      await c.connect();
+      // Past the margin, the original credential is gone: the session id must not go with it.
+      time += 100_000;
+      const updated = c.updateToken(renewed);
+      a.reply((await a.next('reauth')).corr, { type: 'opOk', resumeToken: renewedTicket });
+      await updated;
+      time += 30_000;
+      a.drop();
+      const b = await fake.nextConn();
+      expect((await b.welcome({ resumed: true, expiresAtMs: now + 900_000 })).msg)
+        .toMatchObject({ hello: { token: renewed, resumeToken: renewedTicket, resumeSession: sessionId } });
+      await c.connection.whenConnected();
+      // The connection is on the renewed token already.
+      expect(b.sent('reauth')).toHaveLength(0);
+      expect(c.connection.resumed).toBe(true);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('stops resuming with a renewed token 30 seconds before it expires', async () => {
+    const now = Math.floor(Date.now() / 1000) * 1000;
+    let time = now;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => time);
+    try {
+      const renewed = mintToken('alice', { ttlSecs: 300 });
+      const fake = new FakeStreamTransport(), c = client(fake);
+      const a = await fake.nextConn();
+      await a.welcome({ sessionId, resumeToken: ticket, expiresAtMs: now + 600_000 });
+      await c.connect();
+      const updated = c.updateToken(renewed);
+      a.reply((await a.next('reauth')).corr, { type: 'opOk', resumeToken: Uint8Array.of(5) });
+      await updated;
+      time += 271_000;
+      a.drop();
+      const b = await fake.nextConn();
+      expect((await b.next('hello')).msg.hello).toMatchObject({ token: renewed, resumeToken: undefined, resumeSession: undefined });
+    } finally { clock.mockRestore(); }
+  });
+
+  it('resumes with exactly the renewed token after a renewal changed the rights or signed in', async () => {
+    const narrow = mintToken('alice', { cap: [{ topic: 'chat/one', ops: ['subscribe'] }] });
+    for (const [first, anonymous] of [[mintToken('alice'), false], [mintToken(''), true]] as const) {
+      const renewedTicket = Uint8Array.of(64, 1);
+      const fake = new FakeStreamTransport(), c = client(fake, { token: first });
+      const a = await fake.nextConn();
+      await a.welcome({ sessionId, resumeToken: ticket, anonymous });
+      await c.connect();
+      const updated = c.updateToken(narrow);
+      a.reply((await a.next('reauth')).corr, { type: 'opOk', resumeToken: renewedTicket });
+      await updated;
+      a.drop();
+      const b = await fake.nextConn();
+      expect((await b.next('hello')).msg.hello).toMatchObject({ token: narrow, resumeToken: renewedTicket, resumeSession: sessionId });
+    }
+  });
+
+  it('keeps the original credential when a renewal is refused', async () => {
+    const original = mintToken('alice');
+    const fake = new FakeStreamTransport(), c = client(fake, { token: original });
+    const a = await fake.nextConn();
+    await a.welcome({ sessionId, resumeToken: ticket });
+    await c.connect();
+    const updated = c.updateToken(mintToken('alice', { ttlSecs: 900 }));
+    a.reply((await a.next('reauth')).corr, { type: 'opError', code: Code.QuotaExceeded, message: 'no', retryAfterMs: 0, topicId: 0n });
+    await expect(updated).rejects.toMatchObject({ code: Code.QuotaExceeded });
+    a.drop();
+    const b = await fake.nextConn();
+    expect((await b.next('hello')).msg.hello).toMatchObject({ token: original, resumeToken: ticket, resumeSession: sessionId });
+  });
+
+  it('never resumes a former identity whose renewal is answered late', async () => {
+    const fake = new FakeStreamTransport(), c = client(fake);
+    const a = await fake.nextConn();
+    await a.welcome({ sessionId, resumeToken: ticket });
+    await c.connect();
+    const renewal = c.updateToken(mintToken('alice', { ttlSecs: 900 })).catch(() => {});
+    const reauth = await a.next('reauth');
+    const bob = mintToken('bob');
+    const switched = c.updateToken(bob).catch(() => {});
+    a.reply(reauth.corr, { type: 'opOk', resumeToken: Uint8Array.of(77) });
+    const b = await fake.nextConn();
+    expect((await b.next('hello')).msg.hello).toMatchObject({ token: bob, resumeToken: undefined, resumeSession: undefined });
+    void Promise.all([renewal, switched]);
+  });
+
+  it('does not keep a renewed credential when session resume is off', async () => {
+    const fake = new FakeStreamTransport(), c = client(fake, { sessionResume: false });
+    const a = await fake.nextConn();
+    await a.welcome({ sessionId, resumeToken: ticket });
+    await c.connect();
+    const updated = c.updateToken(mintToken('alice', { ttlSecs: 900 }));
+    a.reply((await a.next('reauth')).corr, { type: 'opOk', resumeToken: Uint8Array.of(77) });
+    await updated;
+    a.drop();
+    const b = await fake.nextConn();
+    expect((await b.next('hello')).msg.hello).toMatchObject({ resumeToken: undefined, resumeSession: undefined });
+  });
+
   it.each([Code.AuthRevoked, Code.AuthInvalid, Code.AuthExpired])('refreshes once after rejected reconnect (%s)', async code => {
     const old = mintToken('alice'), fresh = mintToken('alice', { ttlSecs: 800 });
     const provider = vi.fn(({ reason }: { reason: string }) => reason === 'initial' ? old : fresh);

@@ -131,6 +131,7 @@ describe('server packets', () => {
     },
     { type: 'tokenExpiring', expiresAtMs: 99 },
     { type: 'opOk' },
+    { type: 'opOk', resumeToken: Uint8Array.of(9, 8, 7) },
     { type: 'opError', code: Code.RateLimited, message: 'slow down', retryAfterMs: 10, topicId: 3n },
     { type: 'pubAck', topicId: 3n, level: AckMode.Accepted, cursor: { epoch: BIG, seq: 8n }, duplicate: true, serverTsMs: 4, uid: { hi: 1n, lo: BIG } },
     { type: 'pubAck', topicId: 3n, level: AckMode.Accepted, cursor: { epoch: 0n, seq: 0n }, duplicate: false, serverTsMs: 4, outcome: PublishOutcome.Uncertain, producerSeq: BIG },

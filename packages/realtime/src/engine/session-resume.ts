@@ -1,7 +1,8 @@
-import type { Uuid128, Welcome } from '../transport';
+import type { Uuid128 } from '../transport';
 import { peekJwt } from './token';
 
 interface ResumeState {
+  /** The token `resumeToken` was issued for, sent in the `Hello` that resumes. */
   helloToken: string;
   resumeToken: Uint8Array;
   sessionId: Uuid128;
@@ -38,9 +39,10 @@ export class SessionResume {
     }
   }
 
-  replace(helloToken: string, welcome: Welcome): void {
+  /** Keeps what a `Welcome`, or the answer to a renewal, resumes with. Its parts only work together. */
+  replace(helloToken: string, next: { resumeToken?: Uint8Array; sessionId: Uuid128; expiresAtMs: number }): void {
     this.clear();
-    const { resumeToken, sessionId, expiresAtMs } = welcome;
+    const { resumeToken, sessionId, expiresAtMs } = next;
     const remaining = expiresAtMs - this.now() - 30_000;
     if (!this.enabled || !resumeToken?.length || remaining <= 0) return;
     this.#state = { helloToken, resumeToken: Uint8Array.from(resumeToken), sessionId, expiresAtMs };

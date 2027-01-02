@@ -10,6 +10,7 @@ import {
   type StreamCloseEvent,
   type StreamConnection,
   type StreamTransport,
+  type Uuid128,
   DEFAULT_LIMITS,
   PROTO_MINOR,
   TransportError,
@@ -89,6 +90,7 @@ export class SocketSession implements Session {
   private ackTimer?: ReturnType<typeof setInterval>;
   private refreshing = false;
   private activeToken?: string;
+  private sessionId?: Uuid128;
 
   constructor(
     private readonly host: SessionHost,
@@ -138,6 +140,7 @@ export class SocketSession implements Session {
         resolve: (w) => {
           const t1 = Date.now();
           this.host.clockSample(w.serverTimeMs, (t0 + t1) / 2, t1 - t0);
+          this.sessionId = w.sessionId;
           resume.replace(token, w);
           if (this.host.tokens.current) resume.retainFor(this.host.tokens.current);
           resolve(w);
@@ -517,7 +520,12 @@ export class SocketSession implements Session {
       case 'reauth':
         if (msg.type === 'opOk') {
           this.activeToken = p.token;
-          this.opts.resume.retainFor(p.token);
+          // The credential for the new token, or, from a node that sends none, the original while it lasts.
+          if (msg.resumeToken?.length) {
+            this.opts.resume.replace(p.token, {
+              resumeToken: msg.resumeToken, sessionId: this.sessionId!, expiresAtMs: peekJwt(p.token).exp ?? 0,
+            });
+          } else this.opts.resume.retainFor(p.token);
           p.resolve();
         }
         else if (msg.type === 'opError') p.reject(opError(msg.code, msg.message, msg.retryAfterMs));

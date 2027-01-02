@@ -344,7 +344,13 @@ table TokenExpiring {
   expires_at_ms: ulong;
 }
 
-table OpOk {}
+table OpOk {
+  // Only in the answer to a Reauth on a WebSocket: a resume token for this
+  // connection's session_id, bound to the token just sent. It replaces the one
+  // from Welcome. Absent when the node has session resume turned off, and from
+  // a node that predates the field.
+  resume_token: [ubyte];
+}
 
 table OpError {
   code: Code;

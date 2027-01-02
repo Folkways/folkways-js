@@ -120,7 +120,7 @@ Open the app in two browsers, signed in as different users. A message sent from 
 
 ## Reconnects and session resume
 
-On a WebSocket reconnect, the SDK sends the original sign-in token and the latest session credential in `Hello`. It includes active subscriptions by topic name and their last received cursors in that packet. Subscriptions beyond the node's packet limits follow `Welcome`. A node that accepts the credential returns a new session ID. An older node, or one with resume disabled, can authenticate the same connection normally.
+On a WebSocket reconnect, the SDK sends its latest session credential in `Hello`, with the token that credential was issued for. Each token refresh brings a new credential, so a client that stays connected for hours can still resume. With a node that sends none on a refresh, the client resumes until its original token expires and then signs in normally. The same packet includes active subscriptions by topic name and their last received cursors. Subscriptions beyond the node's packet limits follow `Welcome`. A node that accepts the credential returns a new session ID. An older node, or one with resume disabled, can authenticate the same connection normally.
 
 `client.connection.on('reconnected', ({ resumed, sessionId }) => { /* ... */ })` fires after a subsequent connection opens. Read the same fields on `client.connection` or its snapshot. HTTP connections report `false` and `null`. On a node change, ordered stream replay requires the destination to retain the requested history. A subscription's `gap` event reports an unavailable cursor.
 

@@ -22,8 +22,39 @@ static getSizePrefixedRootAsOpOk(bb:flatbuffers.ByteBuffer, obj?:OpOk):OpOk {
   return (obj || new OpOk()).__init(bb.readInt32(bb.position()) + bb.position(), bb);
 }
 
+resumeToken(index: number):number|null {
+  const offset = this.bb!.__offset(this.bb_pos, 4);
+  return offset ? this.bb!.readUint8(this.bb!.__vector(this.bb_pos + offset) + index) : 0;
+}
+
+resumeTokenLength():number {
+  const offset = this.bb!.__offset(this.bb_pos, 4);
+  return offset ? this.bb!.__vector_len(this.bb_pos + offset) : 0;
+}
+
+resumeTokenArray():Uint8Array|null {
+  const offset = this.bb!.__offset(this.bb_pos, 4);
+  return offset ? new Uint8Array(this.bb!.bytes().buffer, this.bb!.bytes().byteOffset + this.bb!.__vector(this.bb_pos + offset), this.bb!.__vector_len(this.bb_pos + offset)) : null;
+}
+
 static startOpOk(builder:flatbuffers.Builder) {
-  builder.startObject(0);
+  builder.startObject(1);
+}
+
+static addResumeToken(builder:flatbuffers.Builder, resumeTokenOffset:flatbuffers.Offset) {
+  builder.addFieldOffset(0, resumeTokenOffset, 0);
+}
+
+static createResumeTokenVector(builder:flatbuffers.Builder, data:number[]|Uint8Array):flatbuffers.Offset {
+  builder.startVector(1, data.length, 1);
+  for (let i = data.length - 1; i >= 0; i--) {
+    builder.addInt8(data[i]!);
+  }
+  return builder.endVector();
+}
+
+static startResumeTokenVector(builder:flatbuffers.Builder, numElems:number) {
+  builder.startVector(1, numElems, 1);
 }
 
 static endOpOk(builder:flatbuffers.Builder):flatbuffers.Offset {
@@ -31,8 +62,9 @@ static endOpOk(builder:flatbuffers.Builder):flatbuffers.Offset {
   return offset;
 }
 
-static createOpOk(builder:flatbuffers.Builder):flatbuffers.Offset {
+static createOpOk(builder:flatbuffers.Builder, resumeTokenOffset:flatbuffers.Offset):flatbuffers.Offset {
   OpOk.startOpOk(builder);
+  OpOk.addResumeToken(builder, resumeTokenOffset);
   return OpOk.endOpOk(builder);
 }
 }
